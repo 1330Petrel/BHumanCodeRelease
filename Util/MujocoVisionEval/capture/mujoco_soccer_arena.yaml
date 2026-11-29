@@ -1,0 +1,6 @@
+# Arena soccer ball (6-face cube) and grass texture profile for MuJoCo.
+# Point texture_directory to Robocup-Arena/components/unity/Assets/Soccer/Textures.
+name: mujoco_soccer_arena
+texture_directory: ../../../../Robocup-Arena/components/unity/Assets/Soccer/Textures
+grass_texture: grass_dark_scene.png
+grass_repeat_per_m: [0.25, 0.25]
