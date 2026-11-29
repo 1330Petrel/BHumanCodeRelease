@@ -1,0 +1,34 @@
+{
+  "trial": "T2 input-size rescale verification",
+  "replaces_in": "src/vision/src/model/onnx/detection_impl.cpp",
+  "locked_versions": {
+    "t2": "af1cfbf338af7938aad88df1e96035b4d85b1caa",
+    "mujoco_vision": "6b86277f9ded93f1696fd6144b72cd88bf91c650",
+    "bhuman": "7f1c657cb6b95b9bced57c2bf8b85c2e47238a97"
+  },
+  "model": {
+    "name": "T2_20260825_digua_det.onnx",
+    "sha256": "8234ba43ec0f72f6437c8a2a32e3398e8c805ced090d3aa42803bdf6aaa6c4ad",
+    "input": [1, 3, 640, 640],
+    "output": [1, 13, 8400]
+  },
+  "what_to_verify": "Coordinates decoded from the 640x640 network tensor must be rescaled back to the ACTUAL camera input size (544x448) using per-axis scale factors sx = 544/640, sy = 448/640 (including the 113-pixel letterbox offset), NOT a fixed x2 multiplier.",
+  "checks": [
+    {
+      "name": "decode_matches_native_cpp",
+      "method": "Run the native t2_onnx_proxy on the locked 120 RGB set, then decode the same fixed network outputs (t2-network-output.npz) with sx=544/640, sy=448/640 and assert all class boxes and confidences match the C++ baseline within 4e-6 confidence tolerance.",
+      "offline_result": "green-trionda-ablation-120/t2-legacy-decode.jsonl"
+    },
+    {
+      "name": "legacy_x2_control",
+      "method": "Re-decode the same tensor with the old fixed x2 and confirm it reproduces the historical false-positive pattern (0 TP / 16 FP on the native 120 set; count on the green set). This proves the fix is what removes the FP, not the dataset.",
+      "offline_result_native": "vision-ablation-120/t2-legacy-decode.jsonl"
+    },
+    {
+      "name": "real_time_rescale",
+      "method": "On the robot, log the actual image width/height passed to the ONNX runtime for at least one full run; verify sx=width/640 and sy=height/640 are logged and no fixed multiplier appears in the decode path.",
+      "required_log_fields": ["image_width", "image_height", "decode_scale_sx", "decode_scale_sy"]
+    }
+  ],
+  "not_fabricated": "Offline decode comparison is the only evidence claimed; on-robot scale logging still requires teammate integration."
+}

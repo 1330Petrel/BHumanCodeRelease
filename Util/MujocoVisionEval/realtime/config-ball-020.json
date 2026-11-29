@@ -1,0 +1,45 @@
+{
+  "trial": "T2 Ball threshold candidate",
+  "replaces_in": "src/vision/config/vision.yaml",
+  "locked_versions": {
+    "t2": "af1cfbf338af7938aad88df1e96035b4d85b1caa",
+    "mujoco_vision": "6b86277f9ded93f1696fd6144b72cd88bf91c650",
+    "bhuman": "7f1c657cb6b95b9bced57c2bf8b85c2e47238a97"
+  },
+  "model": {
+    "name": "T2_20260825_digua_det.onnx",
+    "sha256": "8234ba43ec0f72f6437c8a2a32e3398e8c805ced090d3aa42803bdf6aaa6c4ad",
+    "input": [
+      1,
+      3,
+      640,
+      640
+    ],
+    "output": [
+      1,
+      13,
+      8400
+    ]
+  },
+  "parameters": {
+    "candidate_threshold": 0.2,
+    "nms_threshold": 0.4,
+    "ball_threshold": 0.2,
+    "single_ball_assumption": false,
+    "class_thresholds_unchanged": true
+  },
+  "rationale": "Offline 120-frame batches: on Arena classic B&W ball + grass, T2 Ball=0.20 raises recall from 81.7% (76/93) to 83.9% (78/93) with 0 FP on 27 no-visible-ball frames and 0 FP on 54 hard-negative no-visible-ball frames (see arena-ablation-120 and arena-hard-neg-ablation). On green-grass/Trionda 120-frame batch, Ball=0.20 matched 91/93 with 0 FP. Lowering the final Ball threshold is only valid for real-time retrial AFTER teammate logs confirm the enlarged hard-negative false-positive rate and decision impact.",
+  "validation_offline": {
+    "required_reports": [
+      "per-frame false-positive index on the no-visible-ball frames",
+      "robot-relative ball-position error on positive frames"
+    ],
+    "expected_run_artifacts": [
+      "metrics.json",
+      "pr-curve-ball.json",
+      "failures.csv",
+      "hard-negative-metrics.json"
+    ]
+  },
+  "not_fabricated": "No real-time FPS, age or competition results are claimed from offline runs."
+}
