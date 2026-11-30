@@ -75,12 +75,14 @@ private:
   // thread, so the published state is atomic.
   static std::atomic<MujocoReplayProvider*> theInstance; /**< The instance in this thread or nullptr. */
   static std::string manifestPathOverride; /**< Manifest path set via setManifest() before the graph starts. */
+  static std::atomic<bool> liveMode; /**< Keep polling the manifest for appended frames. */
 
   std::vector<Record> records; /**< All frames of the replay. */
   std::vector<unsigned char> buffer; /**< Backing storage the provided CameraImage references. */
   size_t index = 0; /**< Index of the frame currently provided. */
   size_t loadedIndex = static_cast<size_t>(-1); /**< Index whose pixels are in buffer. */
   bool provided = false; /**< Was the frame at index already handed to the graph? */
+  std::streamoff readOffset = 0; /**< Byte offset up to which manifest.tsv was parsed. */
   std::atomic<unsigned> completedFrames{0};
   std::atomic<unsigned> providedFrames{0}; /**< How many frames have been provided so far. */
   std::atomic<bool> failed{false}; /**< Was loading the manifest impossible? */
@@ -88,10 +90,21 @@ private:
   /** Load manifest.tsv. */
   bool loadManifest();
 
+  /** Parse the manifest lines appended since readOffset (live mode). */
+  bool appendNewRecords();
+
   /** Read the YUYV payload of a record into the buffer. */
   bool loadImage(const Record& record);
 
 public:
+  /** Identity of one replayed frame, used to match a percept to its input. */
+  struct FrameKey
+  {
+    unsigned timestamp = 0; /**< Manifest timestamp in ms (CameraImage/FrameInfo time). */
+    int widthPairs = 0;
+    int height = 0;
+  };
+
   MujocoReplayProvider();
   ~MujocoReplayProvider();
 
@@ -104,11 +117,21 @@ public:
    */
   static void setManifest(const std::string& path) {manifestPathOverride = path;}
 
+  /**
+   * Stream appended manifest rows instead of stopping at the initial file.
+   * Used by the live replay mode that keeps receiving RGB from robocup_mujoco.
+   */
+  static void setLive(bool value) {liveMode.store(value, std::memory_order_release);}
+  static bool live() {return liveMode.load(std::memory_order_acquire);}
+
   /** Are there frames left to replay? */
   static bool hasMoreFrames();
 
   /** The index of the frame that is currently provided. */
   static size_t currentFrame();
+
+  /** The manifest record of the given index (zeros when the index is out of range). */
+  static FrameKey frameKeyAt(size_t frameIndex);
 
   /** Total number of frames in the manifest. */
   static size_t totalFrames();

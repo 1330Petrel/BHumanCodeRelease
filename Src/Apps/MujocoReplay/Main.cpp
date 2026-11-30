@@ -32,6 +32,8 @@
 #include "Streaming/Output.h"
 #include "Threads/MujocoReplay.h"
 
+#include <atomic>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -104,6 +106,7 @@ int main(int argc, char** argv)
   std::string threadsConfig;
   std::string output;
   std::string scenario = "MujocoReplay";
+  bool live = false;
 
   for(int i = 1; i < argc; ++i)
   {
@@ -117,6 +120,8 @@ int main(int argc, char** argv)
       output = argv[++i];
     else if(arg == "--scenario" && hasNext)
       scenario = argv[++i];
+    else if(arg == "--live")
+      live = true;
     else
     {
       OUTPUT_ERROR("Usage: MujocoReplay --manifest <manifest.tsv> --threads <threads.cfg> "
@@ -132,6 +137,7 @@ int main(int argc, char** argv)
 
   // Picked up by the provider/execution unit before the module graph is created.
   MujocoReplayProvider::setManifest(manifest);
+  MujocoReplayProvider::setLive(live);
   MujocoReplay::setOutput(output);
   const std::string summaryPath = output + ".summary.json";
   MujocoReplay::setSummary(summaryPath);
@@ -188,8 +194,21 @@ int main(int argc, char** argv)
   const unsigned maxWaitForFrames = 15000; // 300 s
   for(unsigned waited = 0; waited < maxWaitForLoad && MujocoReplayProvider::totalFrames() == 0; ++waited)
     Thread::sleep(20);
-  for(unsigned waited = 0; waited < maxWaitForFrames && !MujocoReplayProvider::finished(); ++waited)
-    Thread::sleep(20);
+  if(live)
+  {
+    // Live mode streams frames appended to manifest.tsv until a signal arrives.
+    std::cout << "MujocoReplay: live mode, waiting for frames (Ctrl-C to stop)" << std::endl;
+    static std::atomic<bool> stopRequested{false};
+    std::signal(SIGINT, [](int) { stopRequested.store(true); });
+    std::signal(SIGTERM, [](int) { stopRequested.store(true); });
+    while(!stopRequested.load(std::memory_order_acquire) && !MujocoReplayProvider::hasFailed())
+      Thread::sleep(20);
+  }
+  else
+  {
+    for(unsigned waited = 0; waited < maxWaitForFrames && !MujocoReplayProvider::finished(); ++waited)
+      Thread::sleep(20);
+  }
 
   container.announceStop();
   debug.announceStop();
@@ -227,5 +246,7 @@ int main(int argc, char** argv)
             << MujocoReplay::writtenPercepts() << " ball percepts to " << output << std::endl;
   if(!summaryText.empty())
     std::cout << "MujocoReplay: summary " << summaryText;
+  if(live)
+    return EXIT_SUCCESS;
   return total > 0 && provided == total && MujocoReplay::writtenPercepts() == total ? EXIT_SUCCESS : EXIT_FAILURE;
 }
