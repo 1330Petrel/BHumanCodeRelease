@@ -6,6 +6,8 @@
  */
 #pragma once
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <span>
 #include <asmjit/asmjit.h>
@@ -77,8 +79,22 @@ namespace NeuralNetworkONNX
      */
     static Ort::Env& environment()
     {
+      // The global environment owns the process-wide pool. Its defaults size
+      // that pool to every core and leave spin-waiting on, which burns a full
+      // core per worker even while the network is idle and starves the physics
+      // simulator during live replay. Bound it, and turn spinning off.
+      int threads = 2;
+      if(const char* override = std::getenv("BH_ONNX_THREADS"))
+      {
+        const int parsed = std::atoi(override);
+        if(parsed > 0)
+          threads = parsed;
+      }
       OrtThreadingOptions* threadingOptions = nullptr;
       Ort::GetApi().CreateThreadingOptions(&threadingOptions);
+      Ort::GetApi().SetGlobalIntraOpNumThreads(threadingOptions, threads);
+      Ort::GetApi().SetGlobalInterOpNumThreads(threadingOptions, 1);
+      Ort::GetApi().SetGlobalSpinControl(threadingOptions, 0);
       static Ort::Env environment{threadingOptions};
       Ort::GetApi().ReleaseThreadingOptions(threadingOptions);
       return environment;
@@ -201,7 +217,23 @@ namespace NeuralNetworkONNX
       // Create an ONNX session. Use a global thread pool rather than local pools.
       Ort::SessionOptions sessionOptions;
 #ifndef TARGET_ROBOT
+      // DisablePerSessionThreads() hands every inference to the process-wide
+      // pool, which by default spawns one spinning thread per core. A live
+      // replay shares the machine with the physics simulator, so keep the
+      // budget explicit and bounded (BH_ONNX_THREADS overrides it).
       sessionOptions.DisablePerSessionThreads();
+      sessionOptions.SetExecutionMode(ORT_SEQUENTIAL);
+      {
+        int threads = settings.numOfThreads;
+        if(const char* override = std::getenv("BH_ONNX_THREADS"))
+        {
+          const int parsed = std::atoi(override);
+          if(parsed > 0)
+            threads = parsed;
+        }
+        sessionOptions.SetIntraOpNumThreads(threads);
+        sessionOptions.SetInterOpNumThreads(1);
+      }
 #else
       sessionOptions.SetExecutionMode(ORT_SEQUENTIAL);
       sessionOptions.SetIntraOpNumThreads(settings.numOfThreads);

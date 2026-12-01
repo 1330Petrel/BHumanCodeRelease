@@ -53,6 +53,9 @@ bool MujocoReplay::afterFrame()
 {
   if(MujocoReplayProvider::hasFailed())
     return false;
+  // Capture the index of the frame that was just processed; waitForFrameData()
+  // advances it (in live mode past the end), so read it before that.
+  const size_t consumedFrame = MujocoReplayProvider::currentFrame();
   Blackboard& blackboard = Blackboard::getInstance();
   const bool hasImage = blackboard.exists("CameraImage");
 
@@ -130,10 +133,20 @@ bool MujocoReplay::afterFrame()
   if(!outputPath.empty() && blackboard.exists("BallPercept"))
   {
     const BallPercept& percept = static_cast<const BallPercept&>(blackboard["BallPercept"]);
-    std::ofstream out(outputPath, writtenPercepts() == 0 ? std::ios::trunc : std::ios::app);
+    // The provider's manifest timestamp is the only key that identifies a frame
+    // in live mode: the record index depends on how fast rows are appended and
+    // therefore cannot be derived by the producer.
+    const MujocoReplayProvider::FrameKey key = MujocoReplayProvider::frameKeyAt(consumedFrame);
+    // In live mode the file always holds the newest precept, so the consumer can
+    // poll it the same way it polls the MuJoCo vision worker output.
+    std::ofstream out(outputPath, (MujocoReplayProvider::live() || writtenPercepts() == 0)
+                                   ? std::ios::trunc : std::ios::app);
     if(out.is_open())
     {
-      out << "{\"frame\":" << MujocoReplayProvider::currentFrame()
+      out << "{\"frame\":" << consumedFrame
+          << ",\"timestamp\":" << key.timestamp
+          << ",\"width\":" << key.widthPairs * 2
+          << ",\"height\":" << key.height
           << ",\"status\":\"" << (percept.status == BallPercept::seen ? "seen"
                                   : percept.status == BallPercept::guessed ? "guessed" : "notSeen") << "\""
           << ",\"positionInImage\":[" << percept.positionInImage.x() << "," << percept.positionInImage.y() << "]"
