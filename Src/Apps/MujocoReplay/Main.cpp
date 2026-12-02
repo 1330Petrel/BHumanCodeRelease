@@ -32,12 +32,23 @@
 #include "Streaming/Output.h"
 #include "Threads/MujocoReplay.h"
 
+#include <csignal>
 #include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <iostream>
-#include <sstream>
 #include <string>
+
+static volatile std::sig_atomic_t stopRequested = 0;
+
+static bool manifestHasFrame(const std::string& path)
+{
+  std::ifstream manifest(path);
+  std::string line;
+  while(std::getline(manifest, line) && !manifest.eof())
+    if(!line.empty() && line[0] != '#')
+      return true;
+  return false;
+}
 
 SystemCall::Mode SystemCall::getMode()
 {
@@ -104,6 +115,7 @@ int main(int argc, char** argv)
   std::string threadsConfig;
   std::string output;
   std::string scenario = "MujocoReplay";
+  bool live = false;
 
   for(int i = 1; i < argc; ++i)
   {
@@ -117,10 +129,12 @@ int main(int argc, char** argv)
       output = argv[++i];
     else if(arg == "--scenario" && hasNext)
       scenario = argv[++i];
+    else if(arg == "--live")
+      live = true;
     else
     {
-      OUTPUT_ERROR("Usage: MujocoReplay --manifest <manifest.tsv> --threads <threads.cfg> "
-                   "--output <ball_percepts.jsonl> [--scenario <name>]");
+      std::cerr << "Usage: MujocoReplay --manifest <manifest.tsv> --threads <threads.cfg> "
+                   "--output <ball_percepts.jsonl> [--scenario <name>] [--live]\n";
       return EXIT_FAILURE;
     }
   }
@@ -130,8 +144,41 @@ int main(int argc, char** argv)
     return EXIT_FAILURE;
   }
 
+  if(!std::ofstream(output, std::ios::trunc))
+  {
+    std::cerr << output << ": could not open the percept output.\n";
+    return EXIT_FAILURE;
+  }
+
+  if(!std::getenv("BH_ONNX_THREADS"))
+  {
+#ifdef WINDOWS
+    _putenv_s("BH_ONNX_THREADS", "2");
+#else
+    setenv("BH_ONNX_THREADS", "2", 0);
+#endif
+  }
+
+  constexpr unsigned maxWaitForLoad = 500; // 10 s
+  if(live)
+  {
+    std::signal(SIGINT, [](int) {stopRequested = 1;});
+    std::signal(SIGTERM, [](int) {stopRequested = 1;});
+    unsigned waited = 0;
+    while(waited++ < maxWaitForLoad && !stopRequested && !manifestHasFrame(manifest))
+      Thread::sleep(20);
+    if(stopRequested)
+      return EXIT_SUCCESS;
+    if(!manifestHasFrame(manifest))
+    {
+      std::cerr << manifest << ": timed out waiting for the first complete live frame.\n";
+      return EXIT_FAILURE;
+    }
+  }
+
   // Picked up by the provider/execution unit before the module graph is created.
   MujocoReplayProvider::setManifest(manifest);
+  MujocoReplayProvider::setLive(live);
   MujocoReplay::setOutput(output);
   const std::string summaryPath = output + ".summary.json";
   MujocoReplay::setSummary(summaryPath);
@@ -184,12 +231,20 @@ int main(int argc, char** argv)
   // terminate), so the app only waits: first for the provider to load the
   // manifest, then for the replay to finish.  Bounded so a broken graph cannot
   // hang the tool forever.
-  const unsigned maxWaitForLoad = 500;   // 10 s
-  const unsigned maxWaitForFrames = 15000; // 300 s
-  for(unsigned waited = 0; waited < maxWaitForLoad && MujocoReplayProvider::totalFrames() == 0; ++waited)
+  constexpr unsigned maxWaitForFrames = 15000; // 300 s
+  for(unsigned waited = 0; waited < maxWaitForLoad && !stopRequested && !MujocoReplayProvider::hasFailed()
+      && MujocoReplayProvider::totalFrames() == 0; ++waited)
     Thread::sleep(20);
-  for(unsigned waited = 0; waited < maxWaitForFrames && !MujocoReplayProvider::finished(); ++waited)
-    Thread::sleep(20);
+  if(MujocoReplayProvider::totalFrames() > 0)
+  {
+    if(live)
+      while(!stopRequested && !MujocoReplayProvider::hasFailed() && !MujocoReplay::outputFailed())
+        Thread::sleep(20);
+    else
+      for(unsigned waited = 0; waited < maxWaitForFrames && !MujocoReplayProvider::finished()
+          && !MujocoReplay::outputFailed(); ++waited)
+        Thread::sleep(20);
+  }
 
   container.announceStop();
   debug.announceStop();
@@ -198,34 +253,13 @@ int main(int argc, char** argv)
   debug.stop();
   container.stop();
 
-  // The module thread wrote the summary; the tool only reads it (see MujocoReplay.h).
-  unsigned provided = MujocoReplayProvider::framesProvided();
-  unsigned total = static_cast<unsigned>(MujocoReplayProvider::totalFrames());
-  std::string summaryText;
-  {
-    std::ifstream summaryFile(summaryPath);
-    if(summaryFile.is_open())
-    {
-      std::ostringstream buffer;
-      buffer << summaryFile.rdbuf();
-      summaryText = buffer.str();
-      for(const auto& key : {"\"framesProvided\":", "\"totalFrames\":"})
-      {
-        const std::size_t pos = summaryText.find(key);
-        if(pos == std::string::npos)
-          continue;
-        const unsigned value = static_cast<unsigned>(std::strtoul(summaryText.c_str() + pos + std::strlen(key), nullptr, 10));
-        if(std::string(key) == "\"framesProvided\":")
-          provided = value;
-        else
-          total = value;
-      }
-    }
-  }
-
+  const size_t provided = MujocoReplayProvider::framesProvided();
+  const size_t total = MujocoReplayProvider::totalFrames();
   std::cout << "MujocoReplay: provided " << provided << "/" << total << " frames, wrote "
             << MujocoReplay::writtenPercepts() << " ball percepts to " << output << std::endl;
-  if(!summaryText.empty())
-    std::cout << "MujocoReplay: summary " << summaryText;
+  if(MujocoReplayProvider::hasFailed() || MujocoReplay::outputFailed())
+    return EXIT_FAILURE;
+  if(live)
+    return stopRequested ? EXIT_SUCCESS : EXIT_FAILURE;
   return total > 0 && provided == total && MujocoReplay::writtenPercepts() == total ? EXIT_SUCCESS : EXIT_FAILURE;
 }

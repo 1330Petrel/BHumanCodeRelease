@@ -12,8 +12,8 @@
 #include "MujocoReplay.h"
 
 #include "Framework/Blackboard.h"
-#include "Framework/ModuleGraphRunner.h"
 #include "Modules/Infrastructure/MujocoReplayProvider/MujocoReplayProvider.h"
+#include "Platform/Thread.h"
 #include "Representations/Infrastructure/CameraImage.h"
 #include "Representations/Infrastructure/CameraInfo.h"
 #include "Representations/Infrastructure/FrameInfo.h"
@@ -27,7 +27,8 @@ REGISTER_EXECUTION_UNIT(MujocoReplay)
 
 std::string MujocoReplay::outputPath;
 std::string MujocoReplay::summaryPath;
-std::atomic<unsigned> MujocoReplay::written{0};
+std::atomic<size_t> MujocoReplay::written{0};
+std::atomic<bool> MujocoReplay::writeFailed{false};
 
 bool MujocoReplay::beforeFrame()
 {
@@ -49,23 +50,26 @@ bool MujocoReplay::beforeFrame()
   return MujocoReplayProvider::isFrameDataComplete();
 }
 
+void MujocoReplay::beforeModules()
+{
+  frameStarted = std::chrono::steady_clock::now();
+  BHExecutionUnit::beforeModules();
+}
+
 bool MujocoReplay::afterFrame()
 {
-  if(MujocoReplayProvider::hasFailed())
+  if(MujocoReplayProvider::hasFailed() || !MujocoReplayProvider::frameProvided() || outputFailed())
+  {
+    Thread::sleep(2);
     return false;
-  Blackboard& blackboard = Blackboard::getInstance();
-  const bool hasImage = blackboard.exists("CameraImage");
-
-  if(!hasImage)
-  {
-    // Only reachable if the module graph did not create MujocoReplayProvider.
-    std::cout << "[MujocoReplay] no CameraImage in the blackboard (graph iteration "
-              << MujocoReplayProvider::framesProvided() << " frames so far)" << std::endl;
   }
+  const double latencyMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frameStarted).count();
+  Blackboard& blackboard = Blackboard::getInstance();
+  const CameraImage& image = static_cast<const CameraImage&>(blackboard["CameraImage"]);
+  const size_t frame = MujocoReplayProvider::currentFrame();
 
-  if(hasImage && blackboard.exists("CameraInfo"))
+  if(blackboard.exists("CameraInfo") && (!MujocoReplayProvider::live() || MujocoReplayProvider::framesProvided() == 1))
   {
-    const CameraImage& image = static_cast<const CameraImage&>(blackboard["CameraImage"]);
     const CameraInfo& info = static_cast<const CameraInfo&>(blackboard["CameraInfo"]);
 
     // Mean luma over a sparse grid proves the native accessors really read the
@@ -79,7 +83,7 @@ bool MujocoReplay::afterFrame()
         ++samples;
       }
 
-    std::cout << "[MujocoReplay] frame " << MujocoReplayProvider::currentFrame()
+    std::cout << "[MujocoReplay] frame " << frame
               << " timestamp=" << (blackboard.exists("FrameInfo")
                                    ? static_cast<const FrameInfo&>(blackboard["FrameInfo"]).time
                                    : image.timestamp)
@@ -104,7 +108,7 @@ bool MujocoReplay::afterFrame()
       {
         summary << "{\"framesProvided\":" << MujocoReplayProvider::framesProvided()
                 << ",\"totalFrames\":" << MujocoReplayProvider::totalFrames()
-                << ",\"lastFrame\":" << MujocoReplayProvider::currentFrame()
+                << ",\"lastFrame\":" << frame
                 << ",\"timestamp\":" << image.timestamp
                 << ",\"width_pairs\":" << image.width
                 << ",\"height\":" << image.height
@@ -130,18 +134,26 @@ bool MujocoReplay::afterFrame()
   if(!outputPath.empty() && blackboard.exists("BallPercept"))
   {
     const BallPercept& percept = static_cast<const BallPercept&>(blackboard["BallPercept"]);
-    std::ofstream out(outputPath, writtenPercepts() == 0 ? std::ios::trunc : std::ios::app);
-    if(out.is_open())
+    std::ofstream out(outputPath, std::ios::app);
+    out << "{\"frame\":" << frame
+        << ",\"timestamp\":" << image.timestamp
+        << ",\"width\":" << image.width * 2
+        << ",\"height\":" << image.height
+        << ",\"latency_ms\":" << latencyMs
+        << ",\"status\":\"" << (percept.status == BallPercept::seen ? "seen"
+                                : percept.status == BallPercept::guessed ? "guessed" : "notSeen") << "\""
+        << ",\"positionInImage\":[" << percept.positionInImage.x() << "," << percept.positionInImage.y() << "]"
+        << ",\"radiusInImage\":" << percept.radiusInImage
+        << ",\"positionOnField\":[" << percept.positionOnField.x() << "," << percept.positionOnField.y() << "]"
+        << ",\"radiusOnField\":" << percept.radiusOnField << "}\n";
+    out.close();
+    if(!out)
     {
-      out << "{\"frame\":" << MujocoReplayProvider::currentFrame()
-          << ",\"status\":\"" << (percept.status == BallPercept::seen ? "seen"
-                                  : percept.status == BallPercept::guessed ? "guessed" : "notSeen") << "\""
-          << ",\"positionInImage\":[" << percept.positionInImage.x() << "," << percept.positionInImage.y() << "]"
-          << ",\"radiusInImage\":" << percept.radiusInImage
-          << ",\"positionOnField\":[" << percept.positionOnField.x() << "," << percept.positionOnField.y() << "]"
-          << ",\"radiusOnField\":" << percept.radiusOnField << "}\n";
-      written.fetch_add(1, std::memory_order_release);
+      std::cerr << "[MujocoReplay] could not append to " << outputPath << std::endl;
+      writeFailed = true;
+      return false;
     }
+    ++written;
   }
 
   MujocoReplayProvider::waitForFrameData();

@@ -28,6 +28,7 @@
 #include "Representations/Perception/MeasurementCovariance.h"
 #include "Representations/Perception/ObstaclePercepts/JerseyClassifier.h"
 #include <atomic>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -71,22 +72,27 @@ private:
     std::string imageFile;
   };
 
-  // The provider lives in the module thread while the tool polls it from the main
-  // thread, so the published state is atomic.
-  static std::atomic<MujocoReplayProvider*> theInstance; /**< The instance in this thread or nullptr. */
+  static thread_local MujocoReplayProvider* theInstance; /**< The provider in the module thread. */
   static std::string manifestPathOverride; /**< Manifest path set via setManifest() before the graph starts. */
+  static bool liveMode; /**< Set before the graph starts. */
+  static std::atomic<bool> replayLoops;
+  static std::atomic<bool> failed;
+  static std::atomic<size_t> loadedFrames;
+  static std::atomic<size_t> completedFrames;
+  static std::atomic<size_t> providedFrames;
 
-  std::vector<Record> records; /**< All frames of the replay. */
+  std::ifstream manifest;
+  std::string manifestDirectory;
+  std::streamoff readOffset = 0; /**< First byte of the next complete row. */
+  unsigned lastTimestamp = 0;
+  std::vector<Record> records; /**< Offline bundle or current batch of live frames. */
+  size_t firstRecordIndex = 0; /**< Manifest index of records.front(). */
   std::vector<unsigned char> buffer; /**< Backing storage the provided CameraImage references. */
   size_t index = 0; /**< Index of the frame currently provided. */
-  size_t loadedIndex = static_cast<size_t>(-1); /**< Index whose pixels are in buffer. */
   bool provided = false; /**< Was the frame at index already handed to the graph? */
-  std::atomic<unsigned> completedFrames{0};
-  std::atomic<unsigned> providedFrames{0}; /**< How many frames have been provided so far. */
-  std::atomic<bool> failed{false}; /**< Was loading the manifest impossible? */
 
-  /** Load manifest.tsv. */
-  bool loadManifest();
+  /** Parse new complete rows, including an unterminated final row in offline mode. */
+  bool readManifest();
 
   /** Read the YUYV payload of a record into the buffer. */
   bool loadImage(const Record& record);
@@ -95,30 +101,29 @@ public:
   MujocoReplayProvider();
   ~MujocoReplayProvider();
 
-  /** The live instance in the module thread (nullptr before it is created). */
-  static MujocoReplayProvider* instance();
-
   /**
    * Override the manifest path before the module graph is created.
    * Used by the MujocoReplay command line tool.
    */
   static void setManifest(const std::string& path) {manifestPathOverride = path;}
+  static void setLive(bool value) {liveMode = value;}
+  static bool live() {return liveMode;}
 
-  /** Are there frames left to replay? */
-  static bool hasMoreFrames();
+  /** Was the current frame consumed by the module graph? */
+  static bool frameProvided();
 
   /** The index of the frame that is currently provided. */
   static size_t currentFrame();
 
   /** Total number of frames in the manifest. */
-  static size_t totalFrames();
+  static size_t totalFrames() {return loadedFrames.load();}
 
   /** How many frames were handed to the module graph so far. */
-  static unsigned framesProvided();
+  static size_t framesProvided() {return providedFrames.load();}
 
   /** Is the replay finished (all frames provided and no loop requested)? */
   static bool finished();
-  static bool hasFailed();
+  static bool hasFailed() {return failed.load();}
 
   void update(CameraImage& theCameraImage) override;
   void update(CameraInfo& theCameraInfo) override;

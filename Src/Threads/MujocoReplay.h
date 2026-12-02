@@ -11,7 +11,7 @@
 #include "Tools/Framework/BHExecutionUnit.h"
 
 #include <atomic>
-
+#include <chrono>
 #include <string>
 
 /**
@@ -29,7 +29,9 @@ class MujocoReplay : public BHExecutionUnit
 private:
   static std::string outputPath; /**< Optional BallPercept JSONL output. */
   static std::string summaryPath; /**< Replay summary written by the module thread. */
-  static std::atomic<unsigned> written; /**< Number of BallPercept records written. */
+  static std::atomic<size_t> written; /**< Number of BallPercept records written. */
+  static std::atomic<bool> writeFailed;
+  std::chrono::steady_clock::time_point frameStarted;
 
 public:
   /** Set the JSONL output file (empty disables writing). */
@@ -43,8 +45,10 @@ public:
   static void setSummary(const std::string& path) {summaryPath = path;}
 
   /** Number of BallPercept records written so far (read from the main thread). */
-  static unsigned writtenPercepts() {return written.load(std::memory_order_acquire);}
+  static size_t writtenPercepts() {return written.load();}
+  static bool outputFailed() {return writeFailed.load();}
 
   bool beforeFrame() override;
+  void beforeModules() override;
   bool afterFrame() override;
 };

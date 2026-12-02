@@ -8,6 +8,7 @@
 #include "Framework/Settings.h"
 #include "ImageProcessing/ColorModelConversions.h"
 #include "Platform/File.h"
+#include "Platform/SystemCall.h"
 #include "Tools/Math/Projection.h"
 #include <algorithm>
 #include <cstdint>
@@ -27,6 +28,17 @@ Image<PixelTypes::GrayscaledPixel> greyScaledBoundingBox(1000, 1000);
 
 RobotBallPerceptor::RobotBallPerceptor()
 {
+  if(SystemCall::getMode() == SystemCall::logFileReplay)
+  {
+    if(const char* value = std::getenv("BHUMAN_REPLAY_BALL_RADIUS_FACTOR"))
+    {
+      char* end = nullptr;
+      const float factor = std::strtof(value, &end);
+      if(end != value && *end == '\0' && std::isfinite(factor) && factor >= 0.f)
+        ballPixelRadiusFactor = factor;
+    }
+  }
+
   // Allocate 'Network'
   model = std::make_unique<NeuralNetworkONNX::Model>(std::string(File::getBHDir())
                                                      + "/Config/NeuralNets/RobotBallPerceptor/ball_robot_"
