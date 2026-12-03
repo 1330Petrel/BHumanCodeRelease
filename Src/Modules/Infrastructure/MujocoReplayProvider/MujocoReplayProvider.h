@@ -19,7 +19,12 @@
 #include "Representations/Infrastructure/CameraImage.h"
 #include "Representations/Infrastructure/CameraInfo.h"
 #include "Representations/Infrastructure/FrameInfo.h"
+#include "Representations/Infrastructure/GameState.h"
+#include "Representations/MotionControl/MotionInfo.h"
+#include "Representations/MotionControl/OdometryData.h"
 #include "Representations/Perception/ImagePreprocessing/CameraMatrix.h"
+#include "Representations/Sensing/FallDownState.h"
+#include "Representations/Sensing/IMUValueState.h"
 
 #include "Representations/Configuration/BallSpecification.h"
 #include "Representations/Configuration/RobotDimensions.h"
@@ -38,6 +43,11 @@ MODULE(MujocoReplayProvider,
   PROVIDES(CameraInfo),
   PROVIDES(CameraMatrix),
   PROVIDES(FrameInfo),
+  PROVIDES(OdometryData),
+  PROVIDES(MotionInfo),
+  PROVIDES(GameState),
+  PROVIDES(FallDownState),
+  PROVIDES(IMUValueState),
   PROVIDES(BallSpecification),
   PROVIDES(RobotDimensions),
   PROVIDES(BodyContour),
@@ -70,11 +80,14 @@ private:
     float translation[3] = {0.f, 0.f, 0.f}; /**< camera centre in mm, robot frame */
     float ballRadius = 95.f;
     std::string imageFile;
+    Pose2f odometry;
+    float bodyYawRate = 0.f;
   };
 
   static thread_local MujocoReplayProvider* theInstance; /**< The provider in the module thread. */
   static std::string manifestPathOverride; /**< Manifest path set via setManifest() before the graph starts. */
   static bool liveMode; /**< Set before the graph starts. */
+  static bool modelingMode; /**< The modeling profile requires capture-time odometry. */
   static std::atomic<bool> replayLoops;
   static std::atomic<bool> failed;
   static std::atomic<size_t> loadedFrames;
@@ -88,11 +101,13 @@ private:
   std::vector<Record> records; /**< Offline bundle or current batch of live frames. */
   size_t firstRecordIndex = 0; /**< Manifest index of records.front(). */
   std::vector<unsigned char> buffer; /**< Backing storage the provided CameraImage references. */
+  BallSpecification modelingBallSpecification;
   size_t index = 0; /**< Index of the frame currently provided. */
   bool provided = false; /**< Was the frame at index already handed to the graph? */
 
   /** Parse new complete rows, including an unterminated final row in offline mode. */
   bool readManifest();
+  static bool decodeRecord(const std::string& line, Record& record, unsigned precedingTimestamp);
 
   /** Read the YUYV payload of a record into the buffer. */
   bool loadImage(const Record& record);
@@ -108,6 +123,9 @@ public:
   static void setManifest(const std::string& path) {manifestPathOverride = path;}
   static void setLive(bool value) {liveMode = value;}
   static bool live() {return liveMode;}
+  static void setModeling(bool value) {modelingMode = value;}
+  static bool modeling() {return modelingMode;}
+  static bool checkFirstModelingFrame(const std::string& path);
 
   /** Was the current frame consumed by the module graph? */
   static bool frameProvided();
@@ -129,6 +147,11 @@ public:
   void update(CameraInfo& theCameraInfo) override;
   void update(CameraMatrix& theCameraMatrix) override;
   void update(FrameInfo& theFrameInfo) override;
+  void update(OdometryData& odometry) override;
+  void update(MotionInfo& motion) override;
+  void update(GameState& gameState) override;
+  void update(FallDownState& fallDownState) override;
+  void update(IMUValueState& imu) override;
 
   void update(BallSpecification&) override;
   void update(RobotDimensions&) override;

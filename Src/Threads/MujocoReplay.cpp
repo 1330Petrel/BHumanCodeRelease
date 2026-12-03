@@ -13,10 +13,17 @@
 
 #include "Framework/Blackboard.h"
 #include "Modules/Infrastructure/MujocoReplayProvider/MujocoReplayProvider.h"
+#include "Modules/Infrastructure/InterThreadProviders/PerceptionProviders.h"
 #include "Platform/Thread.h"
+#include "Representations/BehaviorControl/FieldBall.h"
 #include "Representations/Infrastructure/CameraImage.h"
 #include "Representations/Infrastructure/CameraInfo.h"
 #include "Representations/Infrastructure/FrameInfo.h"
+#include "Representations/Modeling/BallModel.h"
+#include "Representations/Modeling/FilteredBallPercepts.h"
+#include "Representations/Modeling/PerceptRegistration.h"
+#include "Representations/Modeling/RobotPose.h"
+#include "Representations/MotionControl/OdometryData.h"
 #include "Representations/Perception/BallPercepts/BallPercept.h"
 #include "Representations/Perception/ImagePreprocessing/CameraMatrix.h"
 
@@ -24,11 +31,14 @@
 #include <iostream>
 
 REGISTER_EXECUTION_UNIT(MujocoReplay)
+REGISTER_EXECUTION_UNIT(MujocoReplayCognition)
 
 std::string MujocoReplay::outputPath;
 std::string MujocoReplay::summaryPath;
 std::atomic<size_t> MujocoReplay::written{0};
 std::atomic<bool> MujocoReplay::writeFailed{false};
+std::string MujocoReplayCognition::outputPath;
+std::atomic<unsigned> MujocoReplayCognition::completedTimestamp{0};
 
 bool MujocoReplay::beforeFrame()
 {
@@ -61,6 +71,17 @@ bool MujocoReplay::afterFrame()
   if(MujocoReplayProvider::hasFailed() || !MujocoReplayProvider::frameProvided() || outputFailed())
   {
     Thread::sleep(2);
+    return false;
+  }
+  if(pendingModelTimestamp)
+  {
+    if(MujocoReplayCognition::lastCompletedTimestamp() == pendingModelTimestamp)
+    {
+      pendingModelTimestamp = 0;
+      MujocoReplayProvider::waitForFrameData();
+    }
+    else
+      Thread::sleep(1);
     return false;
   }
   const double latencyMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frameStarted).count();
@@ -156,6 +177,61 @@ bool MujocoReplay::afterFrame()
     ++written;
   }
 
-  MujocoReplayProvider::waitForFrameData();
+  if(MujocoReplayProvider::modeling())
+    pendingModelTimestamp = image.timestamp;
+  else
+    MujocoReplayProvider::waitForFrameData();
   return false; // Self-clocked replay: do not wait for an external camera message.
+}
+
+bool MujocoReplayCognition::beforeFrame()
+{
+  const Blackboard& board = Blackboard::getInstance();
+  return board.exists("ColorFrameInfo") &&
+         static_cast<const ColorFrameInfo&>(board["ColorFrameInfo"]).time > lastTimestamp;
+}
+
+void MujocoReplayCognition::afterModules()
+{
+  const Blackboard& board = Blackboard::getInstance();
+  const auto& time = static_cast<const FrameInfo&>(board["FrameInfo"]);
+  if(time.time <= lastTimestamp)
+    return;
+  const auto& ball = static_cast<const BallModel&>(board["BallModel"]);
+  const auto& filtered = static_cast<const FilteredBallPercepts&>(board["FilteredBallPercepts"]);
+  const auto& pose = static_cast<const RobotPose&>(board["RobotPose"]);
+  const auto& registration = static_cast<const PerceptRegistration&>(board["PerceptRegistration"]);
+  const auto& fieldBall = static_cast<const FieldBall&>(board["FieldBall"]);
+  const auto& odometry = static_cast<const OdometryData&>(board["OdometryData"]);
+  std::ofstream out(outputPath, std::ios::app);
+  out << "{\"timestamp\":" << time.time
+      << ",\"measurement_count\":" << filtered.percepts.size()
+      << ",\"last_seen_timestamp\":" << ball.timeWhenLastSeen
+      << ",\"ball_xy_mm\":[" << ball.estimate.position.x() << ',' << ball.estimate.position.y() << ']'
+      << ",\"ball_velocity_mm_s\":[" << ball.estimate.velocity.x() << ',' << ball.estimate.velocity.y() << ']'
+      << ",\"ball_stop_xy_mm\":[" << fieldBall.endPositionRelative.x() << ',' << fieldBall.endPositionRelative.y() << ']'
+      << ",\"field_feature_counts\":[" << registration.totalNumberOfAvailableAbsolutePoseMeasurements << ','
+      << registration.totalNumberOfAvailableLandmarks << ',' << registration.totalNumberOfAvailableLines << ']'
+      << ",\"pose_xy_mm_yaw_rad\":[" << pose.translation.x() << ',' << pose.translation.y() << ',' << float(pose.rotation) << ']'
+      << ",\"pose_quality\":" << int(pose.quality)
+      << ",\"odometry_xy_mm_yaw_rad\":[" << odometry.translation.x() << ',' << odometry.translation.y() << ',' << float(odometry.rotation) << "]}\n";
+  out.close();
+  if(!out)
+  {
+    std::cerr << "[MujocoReplayCognition] could not append to " << outputPath << std::endl;
+    MujocoReplay::markOutputFailed();
+    return;
+  }
+  lastTimestamp = pendingTimestamp = time.time;
+}
+
+bool MujocoReplayCognition::afterFrame()
+{
+  if(pendingTimestamp)
+  {
+    // ModuleContainer has sent this frame's feedback to Color by this point.
+    completedTimestamp = pendingTimestamp;
+    pendingTimestamp = 0;
+  }
+  return true;
 }

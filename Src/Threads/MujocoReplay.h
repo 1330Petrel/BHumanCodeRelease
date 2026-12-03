@@ -32,6 +32,7 @@ private:
   static std::atomic<size_t> written; /**< Number of BallPercept records written. */
   static std::atomic<bool> writeFailed;
   std::chrono::steady_clock::time_point frameStarted;
+  unsigned pendingModelTimestamp = 0;
 
 public:
   /** Set the JSONL output file (empty disables writing). */
@@ -47,8 +48,26 @@ public:
   /** Number of BallPercept records written so far (read from the main thread). */
   static size_t writtenPercepts() {return written.load();}
   static bool outputFailed() {return writeFailed.load();}
+  static void markOutputFailed() {writeFailed = true;}
 
   bool beforeFrame() override;
   void beforeModules() override;
+  bool afterFrame() override;
+};
+
+/** Finish model estimation before Color advances to the next replay frame. */
+class MujocoReplayCognition : public BHExecutionUnit
+{
+  static std::string outputPath;
+  static std::atomic<unsigned> completedTimestamp;
+  unsigned lastTimestamp = 0;
+  unsigned pendingTimestamp = 0;
+
+public:
+  static void setOutput(const std::string& path) {outputPath = path;}
+  static unsigned lastCompletedTimestamp() {return completedTimestamp.load();}
+
+  bool beforeFrame() override;
+  void afterModules() override;
   bool afterFrame() override;
 };

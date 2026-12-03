@@ -36,7 +36,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <vector>
 
 static volatile std::sig_atomic_t stopRequested = 0;
 
@@ -114,6 +116,7 @@ int main(int argc, char** argv)
   std::string manifest;
   std::string threadsConfig;
   std::string output;
+  std::string modelingOutput;
   std::string scenario = "MujocoReplay";
   bool live = false;
 
@@ -127,6 +130,8 @@ int main(int argc, char** argv)
       threadsConfig = argv[++i];
     else if(arg == "--output" && hasNext)
       output = argv[++i];
+    else if(arg == "--modeling-output" && hasNext)
+      modelingOutput = argv[++i];
     else if(arg == "--scenario" && hasNext)
       scenario = argv[++i];
     else if(arg == "--live")
@@ -134,7 +139,7 @@ int main(int argc, char** argv)
     else
     {
       std::cerr << "Usage: MujocoReplay --manifest <manifest.tsv> --threads <threads.cfg> "
-                   "--output <ball_percepts.jsonl> [--scenario <name>] [--live]\n";
+                   "--output <ball_percepts.jsonl> [--modeling-output <estimates.jsonl>] [--scenario <name>] [--live]\n";
       return EXIT_FAILURE;
     }
   }
@@ -144,7 +149,15 @@ int main(int argc, char** argv)
     return EXIT_FAILURE;
   }
 
-  if(!std::ofstream(output, std::ios::trunc))
+  const std::string summaryPath = output + ".summary.json";
+  if(!modelingOutput.empty() && (live || output == modelingOutput || summaryPath == modelingOutput))
+  {
+    std::cerr << "Modeling replay requires offline input and a separate output file.\n";
+    return EXIT_FAILURE;
+  }
+
+  if(!std::ofstream(output, std::ios::trunc) ||
+     (!modelingOutput.empty() && !std::ofstream(modelingOutput, std::ios::trunc)))
   {
     std::cerr << output << ": could not open the percept output.\n";
     return EXIT_FAILURE;
@@ -179,8 +192,9 @@ int main(int argc, char** argv)
   // Picked up by the provider/execution unit before the module graph is created.
   MujocoReplayProvider::setManifest(manifest);
   MujocoReplayProvider::setLive(live);
+  MujocoReplayProvider::setModeling(!modelingOutput.empty());
   MujocoReplay::setOutput(output);
-  const std::string summaryPath = output + ".summary.json";
+  MujocoReplayCognition::setOutput(modelingOutput);
   MujocoReplay::setSummary(summaryPath);
 
   FunctionList::execute();
@@ -201,7 +215,21 @@ int main(int argc, char** argv)
     }
   }
 
-  Settings settings("MujocoReplay", 0.01f, Settings::k1, 1, Settings::blue, Settings::blue, 1,
+  const bool hasModelingThread = config().size() == 2 && config()[0].name == "Color" && config()[0].executionUnit == "MujocoReplay" &&
+                                config()[1].name == "Cognition" && config()[1].executionUnit == "MujocoReplayCognition";
+  if(hasModelingThread != MujocoReplayProvider::modeling() || (!hasModelingThread && config().size() != 1))
+  {
+    std::cerr << "Use --modeling-output with the Color/Cognition replay configuration.\n";
+    return EXIT_FAILURE;
+  }
+  // Perception modules compile their models from the first frame's camera mode.
+  if(hasModelingThread && !MujocoReplayProvider::checkFirstModelingFrame(manifest))
+  {
+    std::cerr << manifest << ": expected a first camera frame with capture-time odometry.\n";
+    return EXIT_FAILURE;
+  }
+
+  Settings settings("MujocoReplay", 0.01f, Settings::k1, 1, Settings::blue, Settings::blue, hasModelingThread ? 5 : 1,
                     "Default", scenario, 0);
   settings.updateSearchPath();
   prependConfigDirs(settings, configDirFromThreadsFile(threadsConfig), scenario);
@@ -220,12 +248,22 @@ int main(int argc, char** argv)
   File::setSearchPath(settings.searchPath);
   HeadlessReplayDebug debug(settings, config);
   Logger logger(config);
-  ModuleContainer container(settings, "MujocoReplay", config, 0, &logger);
-  container.connectWithDebug(&debug, config()[0]);
+  std::vector<std::unique_ptr<ModuleContainer>> containers;
+  for(std::size_t index = 0; index < config().size(); ++index)
+    containers.push_back(std::make_unique<ModuleContainer>(settings, "MujocoReplay", config, index, &logger));
+  for(std::size_t index = 0; index < containers.size(); ++index)
+  {
+    auto& container = containers[index];
+    for(const auto& other : containers)
+      if(other != container)
+        container->connectWithSender(other.get(), config);
+    container->connectWithDebug(&debug, config()[index]);
+  }
   File::clearSearchPath();
 
   debug.start();
-  container.start();
+  for(const auto& container : containers)
+    container->start();
 
   // The container drives its own thread (ThreadFrame::threadMain -> init/main/
   // terminate), so the app only waits: first for the provider to load the
@@ -246,12 +284,14 @@ int main(int argc, char** argv)
         Thread::sleep(20);
   }
 
-  container.announceStop();
+  for(const auto& container : containers)
+    container->announceStop();
   debug.announceStop();
   // Debug owns senders referring to the container's receivers. Stop it before
   // container.stop() destroys the receiver queues (especially on error output).
   debug.stop();
-  container.stop();
+  for(const auto& container : containers)
+    container->stop();
 
   const size_t provided = MujocoReplayProvider::framesProvided();
   const size_t total = MujocoReplayProvider::totalFrames();
@@ -261,5 +301,6 @@ int main(int argc, char** argv)
     return EXIT_FAILURE;
   if(live)
     return stopRequested ? EXIT_SUCCESS : EXIT_FAILURE;
-  return total > 0 && provided == total && MujocoReplay::writtenPercepts() == total ? EXIT_SUCCESS : EXIT_FAILURE;
+  return MujocoReplayProvider::finished() && total > 0 && provided == total && MujocoReplay::writtenPercepts() == total
+         ? EXIT_SUCCESS : EXIT_FAILURE;
 }

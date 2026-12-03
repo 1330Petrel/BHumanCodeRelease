@@ -20,6 +20,9 @@
 #include "Math/RotationMatrix.h"
 #include "Tools/Math/Transformation.h"
 #include "Framework/Blackboard.h"
+#include "Framework/Settings.h"
+#include "Streaming/Global.h"
+#include "Streaming/InStreams.h"
 
 #include <fstream>
 #include <iostream>
@@ -32,6 +35,7 @@ MAKE_MODULE(MujocoReplayProvider);
 thread_local MujocoReplayProvider* MujocoReplayProvider::theInstance = nullptr;
 std::string MujocoReplayProvider::manifestPathOverride;
 bool MujocoReplayProvider::liveMode = false;
+bool MujocoReplayProvider::modelingMode = false;
 std::atomic<bool> MujocoReplayProvider::replayLoops{false};
 std::atomic<bool> MujocoReplayProvider::failed{false};
 std::atomic<size_t> MujocoReplayProvider::loadedFrames{0};
@@ -48,6 +52,17 @@ static void reportFailure(const std::string& message)
 
 MujocoReplayProvider::MujocoReplayProvider()
 {
+  if(modeling())
+  {
+    InMapFile specification("ballSpecification.cfg");
+    if(specification.exists())
+      specification >> modelingBallSpecification;
+    else
+    {
+      reportFailure("cannot load the native ballSpecification.cfg for modeling replay");
+      failed = true;
+    }
+  }
   const std::string& path = manifestPathOverride.empty() ? manifestPath : manifestPathOverride;
   manifest.open(path, std::ios::binary);
   if(!manifest.is_open())
@@ -78,6 +93,41 @@ MujocoReplayProvider::~MujocoReplayProvider()
   theInstance = nullptr;
 }
 
+bool MujocoReplayProvider::decodeRecord(const std::string& line, Record& record, unsigned precedingTimestamp)
+{
+  std::istringstream fields(line);
+  fields >> record.timestamp >> record.widthPairs >> record.height
+         >> record.fx >> record.fy >> record.cx >> record.cy;
+  for(int r = 0; r < 3; ++r)
+    for(int c = 0; c < 3; ++c)
+      fields >> record.rotation[r][c];
+  fields >> record.translation[0] >> record.translation[1] >> record.translation[2]
+         >> record.ballRadius >> record.imageFile;
+  if(modeling())
+  {
+    float yaw = 0.f;
+    fields >> record.odometry.translation.x() >> record.odometry.translation.y() >> yaw >> record.bodyYawRate;
+    if(!record.odometry.translation.allFinite() || !std::isfinite(yaw) || !std::isfinite(record.bodyYawRate))
+      return false;
+    record.odometry.rotation = yaw;
+  }
+  return fields && record.widthPairs > 0 && record.height > 0 && record.fx > 0.f && record.fy > 0.f && record.ballRadius > 0.f
+         && (!(live() || modeling()) || record.timestamp > precedingTimestamp);
+}
+
+bool MujocoReplayProvider::checkFirstModelingFrame(const std::string& path)
+{
+  std::ifstream file(path);
+  std::string line;
+  while(std::getline(file, line))
+    if(!line.empty() && line[0] != '#')
+    {
+      Record record;
+      return decodeRecord(line, record, 0);
+    }
+  return false;
+}
+
 bool MujocoReplayProvider::readManifest()
 {
   manifest.clear();
@@ -90,24 +140,14 @@ bool MujocoReplayProvider::readManifest()
     readOffset += static_cast<std::streamoff>(line.size()) + 1;
     if(line.empty() || line[0] == '#')
       continue;
-    std::istringstream fields(line);
     Record record;
-    std::string imageFile;
-    fields >> record.timestamp >> record.widthPairs >> record.height
-           >> record.fx >> record.fy >> record.cx >> record.cy;
-    for(int r = 0; r < 3; ++r)
-      for(int c = 0; c < 3; ++c)
-        fields >> record.rotation[r][c];
-    fields >> record.translation[0] >> record.translation[1] >> record.translation[2]
-           >> record.ballRadius >> imageFile;
-    if(!fields || record.widthPairs <= 0 || record.height <= 0 || record.fx <= 0.f || record.fy <= 0.f
-       || record.ballRadius <= 0.f || (live() && record.timestamp <= lastTimestamp))
+    if(!decodeRecord(line, record, lastTimestamp))
     {
       reportFailure("malformed manifest line: " + line);
       return false;
     }
     lastTimestamp = record.timestamp;
-    record.imageFile = manifestDirectory + imageFile;
+    record.imageFile.insert(0, manifestDirectory);
     records.push_back(record);
     ++loadedFrames;
   }
@@ -196,6 +236,37 @@ void MujocoReplayProvider::update(FrameInfo& theFrameInfo)
     theFrameInfo.time = records[index].timestamp;
 }
 
+void MujocoReplayProvider::update(OdometryData& odometry)
+{
+  if(index < records.size())
+    static_cast<Pose2f&>(odometry) = records[index].odometry;
+}
+
+void MujocoReplayProvider::update(MotionInfo& motion)
+{
+  motion.executedPhase = MotionPhase::stand;
+  // The rig cannot contact the ball with its feet. Skip the estimator's contact stage.
+  motion.isMotionStable = false;
+}
+
+void MujocoReplayProvider::update(GameState& gameState)
+{
+  gameState.state = GameState::playing;
+  gameState.playerState = GameState::active;
+  gameState.playerNumber = Global::getSettings().playerNumber;
+}
+
+void MujocoReplayProvider::update(FallDownState& fallDownState)
+{
+  fallDownState.state = FallDownState::upright;
+}
+
+void MujocoReplayProvider::update(IMUValueState& imu)
+{
+  if(index < records.size())
+    imu.gyroValues.mean.z() = records[index].bodyYawRate;
+}
+
 bool MujocoReplayProvider::frameProvided()
 {
   return theInstance && theInstance->provided;
@@ -248,6 +319,8 @@ void MujocoReplayProvider::waitForFrameData()
 
 void MujocoReplayProvider::update(BallSpecification& specification)
 {
+  if(modeling())
+    specification = modelingBallSpecification;
   if(index < records.size())
     specification.radius = records[index].ballRadius;
 }
