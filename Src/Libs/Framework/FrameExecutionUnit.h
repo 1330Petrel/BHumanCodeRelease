@@ -10,6 +10,8 @@
 #pragma once
 
 #include "Streaming/TypeRegistry.h"
+#include <cstdint>
+#include <string_view>
 
 struct Configuration;
 class LoggingController;
@@ -56,6 +58,11 @@ public:
    * The function is executed immediately after the modules were executed.
    */
   virtual void afterModules() {}
+
+  /** Optional metadata that follows the same inter-thread packet as the representations. */
+  virtual bool receivesFrameTagFrom(std::string_view) const {return false;}
+  virtual void setIncomingFrameTag(std::uint64_t) {}
+  virtual std::uint64_t outgoingFrameTag() const {return 0;}
 
   /**
    * The function is executed in every frame.

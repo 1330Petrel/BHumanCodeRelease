@@ -52,6 +52,8 @@ class X5CameraProvider : public X5CameraProviderBase
   cam_stream::CamStreamReceiver receiver; /**< The receiver for data from the camera service. */
   cam_stream::CamFrame frame; /**< The latest frame received. */
   unsigned lastImageTimestamp = 0; /**< The timestamp of the last image received. */
+  uint64_t captureFrame = 0;
+  bool captureImageSelected = false;
   bool intrinsicsUpdated = false; /**< Were the camera intrinsics and camera info updated with the values received from the camera? */
 #endif
 

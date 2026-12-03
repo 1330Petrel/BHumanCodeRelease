@@ -16,6 +16,8 @@
 #include "Platform/BHAssert.h"
 #include "Platform/SystemCall.h"
 #include "Streaming/Global.h"
+#include "Tools/Debugging/Mark2Capture.h"
+#include "Tools/Debugging/Mark2CaptureGraph.h"
 #include "Tools/Motion/MotionUtilities.h"
 
 MAKE_MODULE(MotionEngine);
@@ -75,6 +77,8 @@ void MotionEngine::update(JointRequest& jointRequest)
 
   // Integrate special cases into the motion request.
   MotionRequest motionRequest = theMotionRequest;
+  const auto traceFrame = Mark2CaptureGraph::incomingMotionFrame;
+  const auto traceTime = traceFrame && traceFrame != Mark2CaptureGraph::lastMotionFrame ? Mark2Capture::monotonicNs() : 0;
   if(forceSitDown)
   {
     // Booster robots can not just sitdown, theredown downgrade into the next safer motion
@@ -258,6 +262,17 @@ void MotionEngine::update(JointRequest& jointRequest)
   // Construct odometry update for this frame.
   odometryOffset.rotation = theOdometryDataPreview.odometryChange.rotation;
   odometryData = theOdometryDataPreview;
+
+  if(traceTime)
+  {
+    Mark2CaptureGraph::firstMotionFrame = Mark2CaptureGraph::lastMotionFrame = traceFrame;
+    Mark2Capture::event("motion_first", traceFrame,
+                       "\"frame_time_ms\":" + std::to_string(theMotionRequest.ballEstimateTimestamp)
+                       + ",\"ball_last_seen_ms\":" + std::to_string(theMotionRequest.ballTimeWhenLastSeen)
+                       + ",\"motion_request\":" + std::to_string(theMotionRequest.motion)
+                       + ",\"effective_motion_request\":" + std::to_string(motionRequest.motion)
+                       + ",\"motion_phase\":" + std::to_string(phase->type), traceTime);
+  }
 }
 
 void MotionEngine::calcArmJoints(Arms::Arm arm, bool setJoints, JointRequest& jointRequest)

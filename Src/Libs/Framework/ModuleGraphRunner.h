@@ -12,6 +12,7 @@
 #include "Framework/Configuration.h"
 #include "Framework/ModuleGraphCreator.h"
 
+#include <cstdint>
 #include <vector>
 
 class In;
@@ -139,7 +140,7 @@ public:
    * @param stream A stream containing representations received from another thread.
    * @param index The index of the thread this packet is from.
    */
-  void readPacket(In& stream, const std::size_t index);
+  void readPacket(In& stream, const std::size_t index, std::uint64_t* frameTag);
 
   /**
    * The function writes a packet to a stream.
@@ -147,7 +148,7 @@ public:
    *               to another thread.
    * @param index The index of the thread this packet is for.
    */
-  void writePacket(Out& stream, const std::size_t index) const;
+  void writePacket(Out& stream, const std::size_t index, const std::uint64_t* frameTag) const;
 
   /**
    * The function checks whether no data would be received in a packet from a

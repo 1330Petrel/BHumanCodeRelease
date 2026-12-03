@@ -132,21 +132,27 @@ void ModuleGraphRunner::execute()
   }
 }
 
-void ModuleGraphRunner::readPacket(In& stream, const std::size_t index)
+void ModuleGraphRunner::readPacket(In& stream, const std::size_t index, std::uint64_t* frameTag)
 {
   unsigned timestamp;
   stream >> timestamp;
   // Communication is only possible if both sides are based on the same module request.
   if(timestamp == this->timestamp)
+  {
+    if(frameTag)
+      stream.read(frameTag, sizeof(*frameTag));
     for(Streamable* s : toReceive[index])
       stream >> *s;
+  }
   else
     stream.skip(10000000); // skip everything
 }
 
-void ModuleGraphRunner::writePacket(Out& stream, const std::size_t index) const
+void ModuleGraphRunner::writePacket(Out& stream, const std::size_t index, const std::uint64_t* frameTag) const
 {
   stream << timestamp;
+  if(frameTag)
+    stream.write(frameTag, sizeof(*frameTag));
   for(const Streamable* s : toSend[index])
     stream << *s;
 }

@@ -14,6 +14,8 @@
 #include "Platform/Thread.h"
 #include "Platform/Time.h"
 #include "Streaming/Global.h"
+#include "Tools/Debugging/Mark2Capture.h"
+#include "Tools/Debugging/Mark2CaptureGraph.h"
 
 REGISTER_EXECUTION_UNIT(Motion)
 
@@ -22,9 +24,25 @@ bool Motion::beforeFrame()
   return LogDataProvider::isFrameDataComplete();
 }
 
+void Motion::beforeModules()
+{
+  Mark2CaptureGraph::firstMotionFrame = 0;
+  BHExecutionUnit::beforeModules();
+}
+
 void Motion::afterModules()
 {
   BoosterProvider::finishFrame();
+}
+
+bool Motion::receivesFrameTagFrom(std::string_view source) const
+{
+  return source == "Cognition" && Mark2Capture::enabled();
+}
+
+void Motion::setIncomingFrameTag(std::uint64_t frame)
+{
+  Mark2CaptureGraph::incomingMotionFrame = frame;
 }
 
 bool Motion::afterFrame()

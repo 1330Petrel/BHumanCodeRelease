@@ -16,6 +16,8 @@ struct ModulePacket
 {
   ModuleGraphRunner* moduleGraphRunner = nullptr; /**< A pointer to the module graph runner. It knows the actual data to be streamed. */
   size_t index = -1; /**< The index of the thread of the packet. */
+  bool carriesFrameTag = false;
+  std::uint64_t frameTag = 0;
 };
 
 /**
@@ -27,7 +29,7 @@ struct ModulePacket
  */
 inline Out& operator<<(Out& stream, const ModulePacket& modulePacket)
 {
-  modulePacket.moduleGraphRunner->writePacket(stream, modulePacket.index);
+  modulePacket.moduleGraphRunner->writePacket(stream, modulePacket.index, modulePacket.carriesFrameTag ? &modulePacket.frameTag : nullptr);
   return stream;
 }
 
@@ -40,6 +42,6 @@ inline Out& operator<<(Out& stream, const ModulePacket& modulePacket)
  */
 inline In& operator>>(In& stream, ModulePacket& modulePacket)
 {
-  modulePacket.moduleGraphRunner->readPacket(stream, modulePacket.index);
+  modulePacket.moduleGraphRunner->readPacket(stream, modulePacket.index, modulePacket.carriesFrameTag ? &modulePacket.frameTag : nullptr);
   return stream;
 }

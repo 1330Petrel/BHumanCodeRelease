@@ -14,7 +14,12 @@
 #include "Platform/SystemCall.h"
 #include "Platform/Thread.h"
 #include "Representations/Communication/BHumanMessageOutputGenerator.h"
+#include "Representations/Modeling/FilteredBallPercepts.h"
+#include "Representations/MotionControl/MotionRequest.h"
 #include "Streaming/Global.h"
+#include "Tools/Debugging/Mark2Capture.h"
+#include <locale>
+#include <sstream>
 
 REGISTER_EXECUTION_UNIT(Cognition)
 
@@ -78,6 +83,14 @@ bool Cognition::beforeFrame()
 
 void Cognition::beforeModules()
 {
+  if(incomingTraceFrame && incomingTraceFrame != lastTraceFrame &&
+     Blackboard::getInstance().exists("ColorFrameInfo"))
+  {
+    lastTraceFrame = incomingTraceFrame;
+    const auto now = Mark2Capture::monotonicNs();
+    const auto time = static_cast<const ColorFrameInfo&>(Blackboard::getInstance()["ColorFrameInfo"]).time;
+    Mark2Capture::event("cognition", incomingTraceFrame, "\"frame_time_ms\":" + std::to_string(time), now);
+  }
   BHExecutionUnit::beforeModules();
   if(SystemCall::getMode() != SystemCall::physicalRobot)
   {
@@ -90,6 +103,45 @@ void Cognition::beforeModules()
 
 void Cognition::afterModules()
 {
+  outgoingTraceFrame = 0;
+  const Blackboard& board = Blackboard::getInstance();
+  if(incomingTraceFrame && board.exists("ColorFrameInfo") && board.exists("MotionRequest"))
+  {
+    const auto now = Mark2Capture::monotonicNs();
+    const auto& request = static_cast<const MotionRequest&>(board["MotionRequest"]);
+    if(request.ballEstimateTimestamp == static_cast<const ColorFrameInfo&>(board["ColorFrameInfo"]).time)
+    {
+      outgoingTraceFrame = incomingTraceFrame;
+      if(outgoingTraceFrame != lastOutputTraceFrame)
+      {
+        lastOutputTraceFrame = outgoingTraceFrame;
+        std::ostringstream fields;
+        fields.imbue(std::locale::classic());
+        fields << "\"frame_time_ms\":" << request.ballEstimateTimestamp
+               << ",\"ball_last_seen_ms\":" << request.ballTimeWhenLastSeen
+               << ",\"ball_estimate_robot_mm\":[" << Mark2Capture::number(request.ballEstimate.position.x())
+               << ',' << Mark2Capture::number(request.ballEstimate.position.y())
+               << "],\"ball_velocity_robot_mm_s\":[" << Mark2Capture::number(request.ballEstimate.velocity.x())
+               << ',' << Mark2Capture::number(request.ballEstimate.velocity.y())
+               << "],\"motion_request\":" << static_cast<unsigned>(request.motion) << ",\"filtered_observation_times_ms\":";
+        if(board.exists("FilteredBallPercepts"))
+        {
+          fields << '[';
+          const auto& percepts = static_cast<const FilteredBallPercepts&>(board["FilteredBallPercepts"]).percepts;
+          for(std::size_t i = 0; i < percepts.size(); ++i)
+          {
+            if(i)
+              fields << ',';
+            fields << percepts[i].timeWhenSeen;
+          }
+          fields << ']';
+        }
+        else
+          fields << "null";
+        Mark2Capture::event("cognition_output", incomingTraceFrame, fields.str(), now);
+      }
+    }
+  }
   if(Blackboard::getInstance().exists("BHumanMessageOutputGenerator")
      && static_cast<const BHumanMessageOutputGenerator&>(Blackboard::getInstance()["BHumanMessageOutputGenerator"]).send
      && static_cast<const BHumanMessageOutputGenerator&>(Blackboard::getInstance()["BHumanMessageOutputGenerator"]).sendThisFrame
@@ -98,6 +150,21 @@ void Cognition::afterModules()
     BH_TRACE_MSG("before BHumanMessageOutputGenerator::send()");
     static_cast<const BHumanMessageOutputGenerator&>(Blackboard::getInstance()["BHumanMessageOutputGenerator"]).send();
   }
+}
+
+bool Cognition::receivesFrameTagFrom(std::string_view source) const
+{
+  return source == "Color" && Mark2Capture::enabled();
+}
+
+void Cognition::setIncomingFrameTag(std::uint64_t frame)
+{
+  incomingTraceFrame = frame;
+}
+
+std::uint64_t Cognition::outgoingFrameTag() const
+{
+  return outgoingTraceFrame;
 }
 
 bool Cognition::afterFrame()

@@ -17,6 +17,8 @@
 #include "Platform/SystemCall.h"
 #include "Platform/Time.h"
 #ifdef TARGET_ROBOT
+#include "Tools/Debugging/Mark2Capture.h"
+#include "Tools/Debugging/Mark2CaptureGraph.h"
 #include <algorithm>
 #include <cstdio>
 #include <fcntl.h>
@@ -147,57 +149,103 @@ void BoosterProvider::buttonEventHandler(const booster_interface::msg::ButtonEve
   }
 }
 
+namespace
+{
+  void traceLowState(const booster_interface::msg::LowState& lowState, unsigned bhumanMs, uint64_t timeNs)
+  {
+    const auto& serial = lowState.motor_state_serial();
+    const auto& parallel = lowState.motor_state_parallel();
+    const auto& imu = lowState.imu_state();
+    std::string fields = "\"source_ns\":null,\"bhuman_ms\":" + std::to_string(bhumanMs);
+    const auto array = [&fields](const char* name, size_t size, auto value)
+    {
+      fields += ",\"";
+      fields += name;
+      fields += "\":[";
+      for(size_t i = 0; i < size; ++i)
+      {
+        if(i)
+          fields += ',';
+        fields += Mark2Capture::number(value(i));
+      }
+      fields += ']';
+    };
+    array("q_rad", serial.size(), [&](size_t i) { return serial[i].q(); });
+    array("dq_rad_s", serial.size(), [&](size_t i) { return serial[i].dq(); });
+    array("tau_nm", serial.size(), [&](size_t i) { return parallel[i].tau_est(); });
+    array("gyro", 3, [&](size_t i) { return imu.gyro()[i]; });
+    array("acc", 3, [&](size_t i) { return imu.acc()[i]; });
+    array("rpy", 3, [&](size_t i) { return imu.rpy()[i]; });
+    Mark2Capture::event("low_state", 0, fields, timeNs);
+  }
+}
+
 void BoosterProvider::lowStateHandler(const booster_interface::msg::LowState& lowState)
 {
+  const uint64_t captureTime = Mark2Capture::enabled() ? Mark2Capture::monotonicNs() : 0;
   // During termination, the low state might be empty
-  if(lowState.motor_state_serial().size() != jointMapping.size())
-    return;
-
-  SYNC;
-  for(size_t joint = 0; joint < lowState.motor_state_serial().size(); ++joint)
+  if(lowState.motor_state_serial().size() != jointMapping.size() ||
+     lowState.motor_state_parallel().size() != jointMapping.size())
   {
-    const size_t index = jointMapping[joint];
-    ASSERT(index != Joints::numOfJoints); // This is not reported correctly, because this thread has no BH_TRACE_INIT
-    jointSensorData.angles[index] = lowState.motor_state_serial()[joint].q();
-    jointSensorData.velocity[index] = lowState.motor_state_serial()[joint].dq();
-    jointSensorData.torque[index] = lowState.motor_state_parallel()[joint].tau_est();
-    const unsigned char temperature = lowState.motor_state_parallel()[joint].temperature();
-    jointSensorData.temperatures[index] = temperature;
-    jointSensorData.status[index] = temperature < minHot ?  JointSensorData::regular
-                                    : temperature < minVeryHot ? JointSensorData::hot
-                                    : temperature < minCriticallyHot ? JointSensorData::veryHot
-                                    : JointSensorData::criticallyHot;
+    if(captureTime)
+      Mark2Capture::event("low_state_rejected", 0,
+                          "\"serial_joint_count\":" + std::to_string(lowState.motor_state_serial().size()) +
+                          ",\"parallel_joint_count\":" + std::to_string(lowState.motor_state_parallel().size()),
+                          captureTime);
+    return;
   }
 
-  if(!armPositionsOK)
+  unsigned bhumanMs;
   {
-    if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::lShoulderPitch]) || !shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::rShoulderPitch]))
+    SYNC;
+    for(size_t joint = 0; joint < lowState.motor_state_serial().size(); ++joint)
     {
-      if(theFrameInfo.getTimeSince(armPositionWarning) > armsWarningTime)
+      const size_t index = jointMapping[joint];
+      ASSERT(index != Joints::numOfJoints); // This is not reported correctly, because this thread has no BH_TRACE_INIT
+      jointSensorData.angles[index] = lowState.motor_state_serial()[joint].q();
+      jointSensorData.velocity[index] = lowState.motor_state_serial()[joint].dq();
+      jointSensorData.torque[index] = lowState.motor_state_parallel()[joint].tau_est();
+      const unsigned char temperature = lowState.motor_state_parallel()[joint].temperature();
+      jointSensorData.temperatures[index] = temperature;
+      jointSensorData.status[index] = temperature < minHot ?  JointSensorData::regular
+                                      : temperature < minVeryHot ? JointSensorData::hot
+                                      : temperature < minCriticallyHot ? JointSensorData::veryHot
+                                      : JointSensorData::criticallyHot;
+    }
+
+    if(!armPositionsOK)
+    {
+      if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::lShoulderPitch]) || !shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::rShoulderPitch]))
       {
-        armPositionWarning = theFrameInfo.time;
-        SystemCall::playSound("siren.wav", true);
-        SystemCall::say("Wrong Arm Position");
-        if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::lShoulderPitch]))
-          SystemCall::say("Left Arm");
-        if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::rShoulderPitch]))
-          SystemCall::say("Right Arm");
+        if(theFrameInfo.getTimeSince(armPositionWarning) > armsWarningTime)
+        {
+          armPositionWarning = theFrameInfo.time;
+          SystemCall::playSound("siren.wav", true);
+          SystemCall::say("Wrong Arm Position");
+          if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::lShoulderPitch]))
+            SystemCall::say("Left Arm");
+          if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::rShoulderPitch]))
+            SystemCall::say("Right Arm");
+        }
+      }
+      else
+      {
+        armPositionsOK = true;
+        if(armPositionWarning != 0)
+          SystemCall::say("Arms are correct");
       }
     }
-    else
-    {
-      armPositionsOK = true;
-      if(armPositionWarning != 0)
-        SystemCall::say("Arms are correct");
-    }
+
+    inertialSensorData.gyro = {lowState.imu_state().gyro()[0], lowState.imu_state().gyro()[1], lowState.imu_state().gyro()[2]};
+    inertialSensorData.acc = {lowState.imu_state().acc()[0], lowState.imu_state().acc()[1], lowState.imu_state().acc()[2]};
+    inertialSensorData.angle = {lowState.imu_state().rpy()[0], lowState.imu_state().rpy()[1], lowState.imu_state().rpy()[2]};
+
+    jointSensorData.timestamp = Time::getRealSystemTime();
+    bhumanMs = jointSensorData.timestamp;
+    frameDataSignal.post();
   }
-
-  inertialSensorData.gyro = {lowState.imu_state().gyro()[0], lowState.imu_state().gyro()[1], lowState.imu_state().gyro()[2]};
-  inertialSensorData.acc = {lowState.imu_state().acc()[0], lowState.imu_state().acc()[1], lowState.imu_state().acc()[2]};
-  inertialSensorData.angle = {lowState.imu_state().rpy()[0], lowState.imu_state().rpy()[1], lowState.imu_state().rpy()[2]};
-
-  jointSensorData.timestamp = Time::getRealSystemTime();
-  frameDataSignal.post();
+  if(captureTime)
+    traceLowState(lowState, bhumanMs, captureTime);
 }
 
 void BoosterProvider::remoteControllerStateHandler(const booster_interface::msg::RemoteControllerState& remoteControllerState)
@@ -562,7 +610,19 @@ void BoosterProvider::finishFrame2()
     motorCmd.weight(1.f);
   }
 
-  VERIFY(lowCmdPublisher.Write(&lowCmd));
+  const uint64_t captureFrame = Mark2CaptureGraph::firstMotionRequestFrame();
+  const uint64_t beforeSubmit = captureFrame ? Mark2Capture::monotonicNs() : 0;
+  const bool submitted = lowCmdPublisher.Write(&lowCmd);
+  if(captureFrame)
+  {
+    const uint64_t returned = Mark2Capture::monotonicNs();
+    Mark2Capture::event("lowcmd_submit", captureFrame,
+                        "\"returned_ns\":" + std::to_string(returned) +
+                        ",\"ok\":" + (submitted ? "true" : "false") +
+                        ",\"emergency_mode\":" + (systemSensorData.emergencyMode ? "true" : "false"),
+                        beforeSubmit);
+  }
+  VERIFY(submitted);
 
   if(Global::getSettings().robotType == Settings::k1)
   {

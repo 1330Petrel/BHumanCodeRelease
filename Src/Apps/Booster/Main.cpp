@@ -17,6 +17,7 @@
 #include <atomic>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <new>
@@ -42,6 +43,7 @@
 #include "Streaming/AutoStreamable.h"
 #include "Streaming/FunctionList.h"
 #include "Streaming/InStreams.h"
+#include "Tools/Debugging/Mark2Capture.h"
 #include "Tools/Motion/MotionPhase.h"
 
 static pid_t bhumanPid = 0;
@@ -539,6 +541,10 @@ static bool initInstance()
 
 int main(int argc, char* argv[])
 {
+  struct CaptureShutdown
+  {
+    ~CaptureShutdown() {Mark2Capture::stop();}
+  } captureShutdown;
   booster::robot::ChannelSubscriber<booster_interface::msg::ButtonEventMsg> buttonEventSubscriber("rt/button_even2", &buttonEventHandler);
   booster::robot::ChannelSubscriber<booster_interface::msg::LowState> lowStateSubscriber(booster::robot::b1::kTopicLowState, &lowStateHandler);
   booster::robot::ChannelSubscriber<booster_interface::msg::RobotStatusDdsMsg> robotStatusSubscriber("rt/device_gateway", &robotStatusHandler);
@@ -842,7 +848,11 @@ int main(int argc, char* argv[])
       return EXIT_FAILURE;
 
     if(run)
+    {
+      if(settings.robotType == Settings::k1)
+        Mark2Capture::start(std::getenv("BHUMAN_MARK2_CAPTURE_DIR"));
       bhumanStart(settings);
+    }
 
     // settings go out of scope here, but everything that needs it later makes a copy.
   }

@@ -36,6 +36,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -52,6 +53,13 @@ struct CamFrame {
     uint16_t width;
     uint16_t height;
     std::vector<uint8_t> nv12; // Y plane (w×h bytes) then interleaved UV (w×h/2)
+    struct WireFrame
+    {
+        uint64_t received_ns = 0;
+        uint64_t connection = 0;
+        uint16_t width = 0, height = 0;
+        uint8_t channel = 0;
+    } wire;
 };
 
 // ── matched stereo pair (left.frame_id == right.frame_id) ────────────────────
@@ -100,6 +108,8 @@ struct RectifiedIntrinsics {
 using StereoCallback      = std::function<void(const StereoFrame &)>;
 using FrameCallback       = std::function<void(const CamFrame &)>;
 using CalibrationCallback = std::function<void(const StereoCalibration &)>;
+using PacketClock = uint64_t (*)();
+using WireEventCallback = std::function<void(const char*, uint64_t, const void*, std::size_t)>;
 
 // ── receiver ─────────────────────────────────────────────────────────────────
 class CamStreamReceiver {
@@ -117,6 +127,8 @@ public:
     // All callbacks may be set simultaneously.
     void onCalibration(CalibrationCallback cb);
     void onStereoFrame(StereoCallback cb);
+    // Optional diagnostics. The clock is sampled after the last payload byte, before eye splitting.
+    void traceWire(PacketClock packet_clock, WireEventCallback cb);
     void onFrame(FrameCallback cb);
 
     // Returns true and fills `out` if calibration has been received at least

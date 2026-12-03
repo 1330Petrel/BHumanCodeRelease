@@ -4,6 +4,8 @@
  */
 
 #include "RobotBallPerceptor.h"
+#include "Tools/Debugging/Mark2Capture.h"
+#include "Tools/Debugging/Mark2CaptureGraph.h"
 #include "Debugging/DebugDrawings.h"
 #include "Framework/Settings.h"
 #include "ImageProcessing/ColorModelConversions.h"
@@ -297,9 +299,15 @@ void RobotBallPerceptor::processFrameOnce()
 
   usefulPredicts.clear();
 
+  const bool trace = Mark2CaptureGraph::currentFrame != 0;
+  if(trace)
+    Mark2CaptureGraph::detector.startedNs = Mark2Capture::monotonicNs();
   STOPWATCH("module:RobotBallPerceptor:preProcess") preProcess();
   STOPWATCH("module:RobotBallPerceptor:apply") compiled.apply();
   STOPWATCH("module:RobotBallPerceptor:extractPredictions") extractPredictions(boxConfidenceThreshold, iouThreshold);
+  if(trace)
+    Mark2CaptureGraph::detector.ballCandidates = std::count_if(usefulPredicts.begin(), usefulPredicts.end(),
+                                                              [](const Prediction& pred) {return pred.type == ball;});
 
   COMPLEX_DRAWING("module:RobotBallPerceptor:box")
   {
@@ -319,6 +327,8 @@ void RobotBallPerceptor::processFrameOnce()
   STOPWATCH("module:RobotBallPerceptor:filterPredictions") filterPredictions();
   STOPWATCH("module:RobotBallPerceptor:writeBallPercept") writeBallPercept(cachedBallPercept);
   STOPWATCH("module:RobotBallPerceptor:writeRobotPercept") writeRobotPercept(cachedRobotPercept);
+  if(trace)
+    Mark2CaptureGraph::detector.finishedNs = Mark2Capture::monotonicNs();
 }
 
 void RobotBallPerceptor::writeBallPercept(BallPercept& theBallPercept)

@@ -52,6 +52,7 @@ void ModuleContainer::connectWithSender(ModuleContainer* sender, const Configura
 {
   receivers.emplace_back(this, sender->getName());
   receivers.back().moduleGraphRunner = &moduleGraphRunner;
+  receivers.back().carriesFrameTag = executionUnit->receivesFrameTagFrom(sender->getName());
   for(std::size_t i = 0; i < config().size(); i++)
     if(sender->getName() == config()[i].name)
     {
@@ -60,6 +61,7 @@ void ModuleContainer::connectWithSender(ModuleContainer* sender, const Configura
     }
   sender->senders.emplace_back(receivers.back(), getName());
   sender->senders.back().moduleGraphRunner = &sender->moduleGraphRunner;
+  sender->senders.back().carriesFrameTag = receivers.back().carriesFrameTag;
   for(std::size_t i = 0; i < config().size(); i++)
     if(getName() == config()[i].name)
     {
@@ -91,8 +93,16 @@ void ModuleContainer::init()
 bool ModuleContainer::main()
 {
   for(Receiver<ModulePacket>& receiver : receivers)
+  {
     if(!moduleGraphRunner.receiverEmpty(receiver.index))
       receiver.receivePacket();
+    if(receiver.carriesFrameTag)
+    {
+      if(moduleGraphRunner.hasChanged() || moduleGraphRunner.receiverEmpty(receiver.index))
+        receiver.frameTag = 0;
+      executionUnit->setIncomingFrameTag(receiver.frameTag);
+    }
+  }
 
   if((executionUnit->beforeFrame() || moduleGraphRunner.hasChanged() || debugRequestWaiting) && moduleGraphRunner.isValid())
   {
@@ -109,6 +119,8 @@ bool ModuleContainer::main()
     for(Sender<ModulePacket>& sender : senders)
       if(!moduleGraphRunner.senderEmpty(sender.index))
       {
+        if(sender.carriesFrameTag)
+          sender.frameTag = executionUnit->outgoingFrameTag();
         BH_TRACE_MSG("before sender.send() to: " + sender.receiverThreadName);
         sender.send();
       }

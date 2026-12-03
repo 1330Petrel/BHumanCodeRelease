@@ -39,7 +39,7 @@ namespace cam_stream {
 //
 // CALIB packet  (CALIB_MAGIC):
 //   uint32_t magic        = 0xCA11B42E
-//   uint32_t payload_len  = sizeof(CalibPayload)  (currently 318)
+//   uint32_t payload_len  = 490 (CalibPayload) or 858 (CalibPayloadLR)
 //   CalibPayload payload
 
 static constexpr uint32_t FRAME_MAGIC    = 0xC0FFEE42u;
@@ -136,6 +136,13 @@ struct CamStreamReceiver::Impl {
     StereoCallback      stereo_cb;
     FrameCallback       frame_cb;
     CalibrationCallback calib_cb;
+    PacketClock packet_clock = nullptr;
+    WireEventCallback wire_cb;
+
+    void wire_event(const char* event, const void* bytes = nullptr, size_t count = 0) {
+        if (wire_cb)
+            wire_cb(event, stat_reconnects.load(std::memory_order_relaxed), bytes, count);
+    }
 
     std::atomic<bool> running{false};
     std::thread       rx_thread;
@@ -253,6 +260,7 @@ struct CamStreamReceiver::Impl {
                     "[cam_stream_receiver] X5 calibration is invalid (fx=%f);"
                     " ignoring it. Run 'sudo bhuman-mode camera-check' on the robot.\n",
                     cp.rect_l_fx);
+            wire_event("invalid_calibration");
             return;
         }
 
@@ -326,6 +334,7 @@ struct CamStreamReceiver::Impl {
             e.timestamp_ns = f.timestamp_ns;
             e.width        = f.width;
             e.height       = static_cast<uint16_t>(eh);
+            e.wire         = f.wire;
             e.nv12.resize(w * eh * 3 / 2);
             std::memcpy(e.nv12.data(), y + eye * w * eh, w * eh);
             std::memcpy(e.nv12.data() + w * eh, uv + eye * w * (eh / 2), w * (eh / 2));
@@ -386,6 +395,7 @@ struct CamStreamReceiver::Impl {
             }
 
             stat_reconnects.fetch_add(1, std::memory_order_relaxed);
+            wire_event("connect");
             fprintf(stderr, "[cam_stream_receiver] connected to %s:%u\n",
                     host.c_str(), port);
 
@@ -401,14 +411,19 @@ struct CamStreamReceiver::Impl {
 
                 if (magic == FRAME_MAGIC) {
                     FrameBody body;
-                    if (!recv_all(fd, &body, sizeof(body), running)) break;
+                    if (!recv_all(fd, &body, sizeof(body), running)) {
+                        if (running)
+                            wire_event("short_frame_header");
+                        break;
+                    }
 
-                    if (body.channel > 1 || body.payload_len == 0 ||
+                    if (body.channel > 1 || body.width % 2 || body.height % 2 || body.payload_len == 0 ||
                         body.payload_len > MAX_PAYLOAD ||
-                        body.payload_len != static_cast<uint32_t>(body.width) * body.height * 3 / 2) {
+                        body.payload_len != size_t(body.width) * body.height * 3 / 2) {
                         fprintf(stderr,
                                 "[cam_stream_receiver] invalid frame header"
                                 " – resyncing\n");
+                        wire_event("invalid_frame_header");
                         break;
                     }
 
@@ -420,8 +435,14 @@ struct CamStreamReceiver::Impl {
                     f.height       = body.height;
                     f.nv12.resize(body.payload_len);
 
-                    if (!recv_all(fd, f.nv12.data(), f.nv12.size(), running))
+                    if (!recv_all(fd, f.nv12.data(), f.nv12.size(), running)) {
+                        if (running)
+                            wire_event("short_frame_payload");
                         break;
+                    }
+                    if (packet_clock)
+                        f.wire = {packet_clock(), stat_reconnects.load(std::memory_order_relaxed),
+                                  body.width, body.height, body.channel};
 
                     if (is_packed(f))
                         deliver_packed(f);
@@ -430,12 +451,20 @@ struct CamStreamReceiver::Impl {
 
                 } else if (magic == CALIB_MAGIC) {
                     uint32_t payload_len;
-                    if (!recv_all(fd, &payload_len, sizeof(payload_len),
-                                  running)) break;
+                    if (!recv_all(fd, &payload_len, sizeof(payload_len), running)) {
+                        if (running)
+                            wire_event("short_calibration_header");
+                        break;
+                    }
 
                     if (payload_len == sizeof(CalibPayloadLR)) {
                         CalibPayloadLR cp;
-                        if (!recv_all(fd, &cp, sizeof(cp), running)) break;
+                        if (!recv_all(fd, &cp, sizeof(cp), running)) {
+                            if (running)
+                                wire_event("short_calibration_payload");
+                            break;
+                        }
+                        wire_event("calibration", &cp, sizeof(cp));
                         handle_calib_lr(cp);
                         continue;
                     }
@@ -445,25 +474,34 @@ struct CamStreamReceiver::Impl {
                                 "[cam_stream_receiver] unexpected calib size"
                                 " %u (expected %zu) – resyncing\n",
                                 payload_len, sizeof(CalibPayload));
+                        wire_event("invalid_calibration_size");
                         break;
                     }
 
                     CalibPayload cp;
-                    if (!recv_all(fd, &cp, sizeof(cp), running)) break;
+                    if (!recv_all(fd, &cp, sizeof(cp), running)) {
+                        if (running)
+                            wire_event("short_calibration_payload");
+                        break;
+                    }
+                    wire_event("calibration", &cp, sizeof(cp));
                     handle_calib(cp);
 
                 } else {
                     fprintf(stderr,
                             "[cam_stream_receiver] bad magic 0x%08X"
                             " – resyncing\n", magic);
+                    wire_event("bad_magic");
                     break;
                 }
             }
 
             close(fd);
-            if (running)
+            if (running) {
+                wire_event("disconnect");
                 fprintf(stderr,
                         "[cam_stream_receiver] disconnected, retrying...\n");
+            }
         }
     }
 };
@@ -473,6 +511,11 @@ CamStreamReceiver::CamStreamReceiver(std::string host, uint16_t port)
     : impl_(std::make_unique<Impl>(std::move(host), port)) {}
 
 CamStreamReceiver::~CamStreamReceiver() { stop(); }
+
+void CamStreamReceiver::traceWire(PacketClock packet_clock, WireEventCallback cb) {
+    impl_->packet_clock = packet_clock;
+    impl_->wire_cb = std::move(cb);
+}
 
 void CamStreamReceiver::onCalibration(CalibrationCallback cb) {
     impl_->calib_cb = std::move(cb);
