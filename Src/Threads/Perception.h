@@ -20,5 +20,6 @@ class Perception : public BHExecutionUnit
 public:
   bool beforeFrame() override;
   void beforeModules() override;
+  void afterModules() override;
   bool afterFrame() override;
 };
