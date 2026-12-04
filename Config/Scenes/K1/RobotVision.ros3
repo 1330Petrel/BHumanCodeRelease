@@ -1,0 +1,3 @@
+<Simulation>
+  <Include href="Robot.ros3"/>
+</Simulation>

@@ -7,7 +7,10 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <span>
+#include <string_view>
 #include <asmjit/asmjit.h>
 #include <onnxruntime_cxx_api.h>
 #include <iostream>
@@ -71,16 +74,26 @@ namespace NeuralNetworkONNX
     std::vector<Ort::Value> outputTensors; /**< The pre-allocated tensors for each output. */
     std::vector<unsigned char*> uint8Buffers; /**< For each input that is encoded as unsigned chars, a buffer of the required size is provided. Otherwise, the entry is nullptr. */
 
-    /**
-     * Helper method to create a single ONNX environment that hosts the global
-     * thread pool.
-     */
+    /** Configure the process pool when an application sets its ONNX thread budget. */
+    static Ort::ThreadingOptions threadingOptions()
+    {
+      Ort::ThreadingOptions options;
+      if(const char* value = std::getenv("BH_ONNX_THREADS"))
+      {
+        const std::string_view budget(value);
+        int threads = 0;
+        const auto parsed = std::from_chars(budget.data(), budget.data() + budget.size(), threads);
+        if(parsed.ec != std::errc() || parsed.ptr != budget.data() + budget.size() || threads <= 0)
+          threads = 2;
+        options.SetGlobalIntraOpNumThreads(threads).SetGlobalInterOpNumThreads(1).SetGlobalSpinControl(0);
+      }
+      return options;
+    }
+
+    /** The ONNX environment that hosts the global thread pool. */
     static Ort::Env& environment()
     {
-      OrtThreadingOptions* threadingOptions = nullptr;
-      Ort::GetApi().CreateThreadingOptions(&threadingOptions);
-      static Ort::Env environment{threadingOptions};
-      Ort::GetApi().ReleaseThreadingOptions(threadingOptions);
+      static Ort::Env environment{threadingOptions()};
       return environment;
     }
 
@@ -175,10 +188,7 @@ namespace NeuralNetworkONNX
 #ifdef TARGET_ROBOT
       env = std::make_unique<Ort::Env>();
 #elif defined WINDOWS
-      OrtThreadingOptions* threadingOptions = nullptr;
-      Ort::GetApi().CreateThreadingOptions(&threadingOptions);
-      env = std::make_unique<Ort::Env>(threadingOptions);
-      Ort::GetApi().ReleaseThreadingOptions(threadingOptions);
+      env = std::make_unique<Ort::Env>(threadingOptions());
 #endif
     }
 

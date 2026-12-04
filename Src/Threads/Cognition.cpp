@@ -13,6 +13,7 @@
 #include "Modules/Infrastructure/LogDataProvider/LogDataProvider.h"
 #include "Platform/SystemCall.h"
 #include "Platform/Thread.h"
+#include "Representations/BehaviorControl/FieldBall.h"
 #include "Representations/Communication/BHumanMessageOutputGenerator.h"
 #include "Representations/Modeling/FilteredBallPercepts.h"
 #include "Representations/MotionControl/MotionRequest.h"
@@ -20,6 +21,10 @@
 #include "Tools/Debugging/Mark2Capture.h"
 #include <locale>
 #include <sstream>
+#include "Representations/Modeling/BallModel.h"
+#include "Representations/Modeling/PerceptRegistration.h"
+#include "Representations/Modeling/RobotPose.h"
+#include <cstdio>
 
 REGISTER_EXECUTION_UNIT(Cognition)
 
@@ -46,7 +51,7 @@ bool Cognition::beforeFrame()
   }
 
   const unsigned frameTime = static_cast<FrameInfo*>(const_cast<Streamable*>(&Blackboard::getInstance()
-    ["ColorFrameInfo"]))->time;
+                             ["ColorFrameInfo"]))->time;
 
   // Begin a new frame if either there is data for a new one left over from
   // the previous frame or we have two from which we can choose.
@@ -140,6 +145,26 @@ void Cognition::afterModules()
           fields << "null";
         Mark2Capture::event("cognition_output", incomingTraceFrame, fields.str(), now);
       }
+    }
+  }
+  DEBUG_RESPONSE("simulation:visionTrace")
+  {
+    const auto& board = Blackboard::getInstance();
+    if(board.exists("BallModel") && board.exists("FieldBall") && board.exists("FilteredBallPercepts") &&
+       board.exists("PerceptRegistration") && board.exists("RobotPose") && board.exists("MotionRequest"))
+    {
+      const auto& ball = static_cast<const BallModel&>(board["BallModel"]);
+      const auto& fieldBall = static_cast<const FieldBall&>(board["FieldBall"]);
+      const auto& filtered = static_cast<const FilteredBallPercepts&>(board["FilteredBallPercepts"]);
+      const auto& registration = static_cast<const PerceptRegistration&>(board["PerceptRegistration"]);
+      const auto& pose = static_cast<const RobotPose&>(board["RobotPose"]);
+      const auto& motion = static_cast<const MotionRequest&>(board["MotionRequest"]);
+      std::printf("simulation-vision cognition t=%u accepted=%zu last_seen=%u ball_mm=%.1f,%.1f velocity_mm_s=%.1f,%.1f end_mm=%.1f,%.1f "
+                  "registrations=%d,%d,%d pose_mm_rad=%.1f,%.1f,%.4f pose_quality=%d motion=%d\n",
+                  lastFrameTime, filtered.percepts.size(), ball.timeWhenLastSeen, ball.estimate.position.x(), ball.estimate.position.y(),
+                  ball.estimate.velocity.x(), ball.estimate.velocity.y(), fieldBall.endPositionRelative.x(), fieldBall.endPositionRelative.y(),
+                  registration.totalNumberOfAvailableAbsolutePoseMeasurements, registration.totalNumberOfAvailableLandmarks,
+                  registration.totalNumberOfAvailableLines, pose.translation.x(), pose.translation.y(), float(pose.rotation), int(pose.quality), int(motion.motion));
     }
   }
   if(Blackboard::getInstance().exists("BHumanMessageOutputGenerator")

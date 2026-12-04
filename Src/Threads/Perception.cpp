@@ -18,6 +18,10 @@
 #include "Tools/Debugging/Mark2CaptureGraph.h"
 #include <locale>
 #include <sstream>
+#include "Representations/Infrastructure/CameraImage.h"
+#include "Representations/Perception/FieldPercepts/LinesPercept.h"
+#include <cstdint>
+#include <cstdio>
 
 REGISTER_EXECUTION_UNIT(Perception)
 
@@ -81,6 +85,27 @@ std::uint64_t Perception::outgoingFrameTag() const
 
 void Perception::afterModules()
 {
+  DEBUG_RESPONSE("simulation:visionTrace")
+  {
+    const auto& board = Blackboard::getInstance();
+    if(!board.exists("CameraImage") || !board.exists("CameraMatrix") ||
+       !board.exists("BallPercept") || !board.exists("LinesPercept"))
+      return;
+
+    const auto& image = static_cast<const CameraImage&>(board["CameraImage"]);
+    const auto& camera = static_cast<const CameraMatrix&>(board["CameraMatrix"]);
+    const auto& ball = static_cast<const BallPercept&>(board["BallPercept"]);
+    const auto& lines = static_cast<const LinesPercept&>(board["LinesPercept"]);
+    // Sample luma to distinguish live camera frames from a blank or repeated feed.
+    std::uint32_t checksum = 2166136261u;
+    for(unsigned y = 0; y < image.height; y += 16)
+      for(unsigned x = 0; x < image.width; x += 16)
+        checksum = (checksum ^ image[y][x].y0) * 16777619u;
+    std::printf("simulation-vision color t=%u size=%ux%u luma=%u camera_valid=%d ball=%d xy_mm=%.1f,%.1f lines=%zu\n",
+                image.timestamp, image.width * 2, image.height, checksum, camera.isValid,
+                int(ball.status), ball.positionOnField.x(), ball.positionOnField.y(), lines.lines.size());
+  }
+
   const auto frame = Mark2CaptureGraph::currentFrame;
   if(!frame || frame == lastTraceFrame)
     return;
