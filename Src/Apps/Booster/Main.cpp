@@ -29,6 +29,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "K1VisionOnly.h"
 #include "Framework/Robot.h"
 #include "Framework/Robots.h"
 #include "Framework/Settings.h"
@@ -49,6 +50,7 @@
 static pid_t bhumanPid = 0;
 static Robot* robot = nullptr;
 static bool run = true;
+static bool visionOnly = false;
 static pthread_t mainThread;
 static Settings::RobotType robotType = Settings::k1;
 static BoosterStatus localBoosterStatus; /**< Used if the shared memory cannot be mapped. */
@@ -95,7 +97,7 @@ static unsigned timeWhenAskedToTerminate = 0;
 
 SystemCall::Mode SystemCall::getMode()
 {
-  return physicalRobot;
+  return visionOnly ? logFileReplay : physicalRobot;
 }
 
 static void bhumanStart(const Settings& settings)
@@ -541,6 +543,15 @@ static bool initInstance()
 
 int main(int argc, char* argv[])
 {
+  if(argc > 1 && !strcmp(argv[1], "--vision-only"))
+  {
+    // Enter before creating the physical application or initializing its channels.
+    visionOnly = true;
+    SystemCall::mute(true);
+    std::fputs("K1_VISION_ONLY_V1\n", stderr);
+    return runK1VisionOnly(argc - 1, argv + 1);
+  }
+
   struct CaptureShutdown
   {
     ~CaptureShutdown() {Mark2Capture::stop();}

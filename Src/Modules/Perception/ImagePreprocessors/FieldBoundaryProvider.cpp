@@ -14,6 +14,7 @@
 #include "Platform/BHAssert.h"
 #include "Platform/File.h"
 #include "Debugging/DebugDrawings.h"
+#include "Platform/SystemCall.h"
 #include "Streaming/Global.h"
 #include "ImageProcessing/PatchUtilities.h"
 #include "Tools/Math/Transformation.h"
@@ -28,7 +29,7 @@ FieldBoundaryProvider::FieldBoundaryProvider() :
 
   NeuralNetwork::CompilationSettings settings;
 #ifdef TARGET_ROBOT
-  settings.useTensorRT = true;
+  settings.useTensorRT = SystemCall::getMode() != SystemCall::logFileReplay;
   settings.fp16 = true;
 #elif defined MACOS && defined __arm64__
   settings.useCoreML = true;

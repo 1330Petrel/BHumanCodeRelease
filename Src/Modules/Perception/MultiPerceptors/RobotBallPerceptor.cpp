@@ -4,6 +4,7 @@
  */
 
 #include "RobotBallPerceptor.h"
+#include "Tools/Debugging/K1VisionDetectionTrace.h"
 #include "Tools/Debugging/Mark2Capture.h"
 #include "Tools/Debugging/Mark2CaptureGraph.h"
 #include "Debugging/DebugDrawings.h"
@@ -32,9 +33,12 @@ RobotBallPerceptor::RobotBallPerceptor()
                                                      + std::to_string(theCameraInfo.width)
                                                      + ".onnx");
   NeuralNetworkONNX::CompilationSettings settings;
-  settings.useTensorRT = true;
+  const bool visionOnly = K1VisionDetectionTrace::enabled;
+  settings.useTensorRT = !visionOnly;
   settings.fp16 = true;
-  settings.useCoreML = true;
+  settings.useCoreML = !visionOnly;
+  if(visionOnly)
+    settings.numOfThreads = 2;
   compiled.compile(*model, settings);
 
   // Set the input size (it's squared)
@@ -302,9 +306,31 @@ void RobotBallPerceptor::processFrameOnce()
   const bool trace = Mark2CaptureGraph::currentFrame != 0;
   if(trace)
     Mark2CaptureGraph::detector.startedNs = Mark2Capture::monotonicNs();
+  auto* detection = K1VisionDetectionTrace::enabled ? &K1VisionDetectionTrace::frame : nullptr;
+  if(detection)
+  {
+    detection->timestamp = theCameraImage.timestamp;
+    detection->geometryPostprocessEnd = 0;
+    detection->preprocessStart = Mark2Capture::monotonicNs();
+  }
   STOPWATCH("module:RobotBallPerceptor:preProcess") preProcess();
+  if(detection)
+    detection->inferenceStart = Mark2Capture::monotonicNs();
   STOPWATCH("module:RobotBallPerceptor:apply") compiled.apply();
+  if(detection)
+    detection->inferenceEnd = Mark2Capture::monotonicNs();
   STOPWATCH("module:RobotBallPerceptor:extractPredictions") extractPredictions(boxConfidenceThreshold, iouThreshold);
+  if(detection)
+  {
+    detection->decodeNmsEnd = Mark2Capture::monotonicNs();
+    detection->confidenceThreshold = boxConfidenceThreshold;
+    detection->iouThreshold = iouThreshold;
+    detection->candidates.clear();
+    for(const Prediction& prediction : usefulPredicts)
+      detection->candidates.push_back({static_cast<int>(prediction.type), prediction.probability,
+                                       {prediction.topLeft.x(), prediction.topLeft.y(),
+                                        prediction.bottomRight.x(), prediction.bottomRight.y()}});
+  }
   if(trace)
     Mark2CaptureGraph::detector.ballCandidates = std::count_if(usefulPredicts.begin(), usefulPredicts.end(),
                                                               [](const Prediction& pred) {return pred.type == ball;});
@@ -324,9 +350,13 @@ void RobotBallPerceptor::processFrameOnce()
     }
   }
 
+  if(detection)
+    detection->geometryPostprocessStart = Mark2Capture::monotonicNs();
   STOPWATCH("module:RobotBallPerceptor:filterPredictions") filterPredictions();
   STOPWATCH("module:RobotBallPerceptor:writeBallPercept") writeBallPercept(cachedBallPercept);
   STOPWATCH("module:RobotBallPerceptor:writeRobotPercept") writeRobotPercept(cachedRobotPercept);
+  if(detection)
+    detection->geometryPostprocessEnd = Mark2Capture::monotonicNs();
   if(trace)
     Mark2CaptureGraph::detector.finishedNs = Mark2Capture::monotonicNs();
 }

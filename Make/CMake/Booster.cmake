@@ -2,7 +2,9 @@ set(BOOSTER_ROOT_DIR "${BHUMAN_PREFIX}/Src/Apps/Booster")
 set(BOOSTER_OUTPUT_DIR "${OUTPUT_PREFIX}/Build/Linux/Booster/$<CONFIG>")
 
 set(BOOSTER_SOURCES
-    "${BOOSTER_ROOT_DIR}/Main.cpp")
+    "${BOOSTER_ROOT_DIR}/Main.cpp"
+    "${BOOSTER_ROOT_DIR}/K1VisionOnly.cpp"
+    "${BOOSTER_ROOT_DIR}/K1VisionOnly.h")
 
 if(BUILD_BOOSTER)
   if(NOT MACOS AND NOT (LINUX AND ${CMAKE_CXX_COMPILER_ID} STREQUAL Clang))
