@@ -36,7 +36,7 @@ namespace
   {
     constexpr std::array allowedProviders{
       "K1VisionInputProvider", "RobotBallPerceptor", "JerseyClassifierProvider",
-      "ECImageProvider", "FieldBoundaryProvider", "ConfigurationDataProvider",
+      "ECImageProvider", "FieldBoundaryProvider", "ConfigurationDataProvider", "MeasurementCovarianceProvider",
       "ScanGridProvider", "RelativeFieldColorsProvider", "ScanLineRegionizer",
       "LinePerceptor", "IntersectionsCandidatesProvider", "IntersectionsClassifier",
       "FieldLinesProvider", "CenterCircleWithLinePerceptor", "PenaltyMarkRegionsProvider",
@@ -208,7 +208,7 @@ int runK1VisionOnly(int argc, char** argv)
           << ",\"frames_acknowledged\":" << acknowledged
           << ",\"game_state\":\"synthetic_playing\",\"motion_state\":\"synthetic_stand\","
           << "\"fall_state\":\"synthetic_upright\",\"body_contour\":\"missing\","
-          << "\"projection_covariance\":\"unit_placeholder\",\"location\":\"Default\"}\n";
+          << "\"projection_covariance\":\"native_standing_model\",\"location\":\"Default\"}\n";
   summary.close();
   if(!closed || !summary)
     std::cerr << "K1 vision stopped without a complete aligned archive" << std::endl;

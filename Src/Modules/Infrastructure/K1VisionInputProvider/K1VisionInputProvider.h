@@ -10,7 +10,6 @@
 #include "Representations/MotionControl/OdometryData.h"
 #include "Representations/Perception/ImagePreprocessing/BodyContour.h"
 #include "Representations/Perception/ImagePreprocessing/CameraMatrix.h"
-#include "Representations/Perception/MeasurementCovariance.h"
 #include "Representations/Sensing/FallDownState.h"
 #include "Representations/Sensing/IMUValueState.h"
 #include <atomic>
@@ -33,7 +32,6 @@ MODULE(K1VisionInputProvider,
   PROVIDES(IMUValueState),
   PROVIDES(BallSpecification),
   PROVIDES(BodyContour),
-  PROVIDES(MeasurementCovariance),
 });
 
 class K1VisionInputProvider : public K1VisionInputProviderBase
@@ -108,5 +106,4 @@ private:
   void update(IMUValueState& imu) override;
   void update(BallSpecification& ball) override;
   void update(BodyContour& contour) override;
-  void update(MeasurementCovariance& measurement) override;
 };

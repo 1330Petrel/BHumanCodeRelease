@@ -5,7 +5,6 @@
 #include "Streaming/Global.h"
 #include "Streaming/InStreams.h"
 #include "Tools/Debugging/Mark2Capture.h"
-#include "Tools/Math/Transformation.h"
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -250,17 +249,4 @@ void K1VisionInputProvider::update(BallSpecification& ball)
 void K1VisionInputProvider::update(BodyContour& contour)
 {
   contour.lines.clear(); // The vendor camera stream does not carry a robot silhouette.
-}
-
-void K1VisionInputProvider::update(MeasurementCovariance& measurement)
-{
-  measurement.transformPointWithCov = [this](const Vector2f& pixel, float z, Vector2f& position, Matrix2f& covariance)
-  {
-    CameraInfo info;
-    CameraMatrix camera;
-    update(info);
-    update(camera);
-    covariance = Matrix2f::Identity(); // Placeholder, not a calibrated measurement covariance.
-    return camera.isValid && Transformation::imageToRobotHorizontalPlane(pixel, z, camera, info, position);
-  };
 }
