@@ -40,7 +40,7 @@ class VisionOnlyInputTest(unittest.TestCase):
         np.testing.assert_allclose(p, [0.01, 0.01, 0.91])
         np.testing.assert_allclose(r, np.eye(3))
 
-    def test_manifest_uses_admission_sequence_when_source_has_gaps(self):
+    def test_queue_full_keeps_aligned_inputs_without_consuming_a_native_key(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             spool = Spool(path, Inputs("head_pitch_link"), 1)
@@ -78,6 +78,22 @@ class VisionOnlyInputTest(unittest.TestCase):
                 "height": 2,
                 "step": 2,
             }
+            rejected = dict(event, image_sequence=6)
+            with spool.manifest_path.open("a") as manifest:
+                spool.model(
+                    rejected, Image(rejected, b""), aligned, manifest, admit=False
+                )
+            self.assertEqual(rejected["status"], "native_queue_full")
+            self.assertTrue(
+                {"camera_info", "head_pose", "odometry", "imu", "camera_geometry"}
+                <= rejected.keys()
+            )
+            self.assertTrue(
+                {"native_frame", "timestamp_ms", "yuyv_file"}.isdisjoint(rejected)
+            )
+            self.assertEqual((path / rejected["lowstate_cdr_file"]).read_bytes(), imu)
+            self.assertEqual(spool.published, 0)
+            self.assertEqual(spool.manifest_path.read_bytes(), b"")
             with spool.manifest_path.open("a") as manifest:
                 spool.model(
                     event, Image(event, b"\x01\x02\x03\x04\x05\x06"), aligned, manifest

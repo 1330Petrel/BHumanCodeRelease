@@ -331,7 +331,7 @@ class Spool:
                 self.estimate_offset += len(line)
                 self.completed += 1
 
-    def model(self, event, image, aligned, manifest):
+    def model(self, event, image, aligned, manifest, *, admit=True):
         camera, head, odom, imu, camera_tf, point_tf = aligned
         origin = point_tf if self.inputs.head_origin == HEAD_POINT else None
         camera_t, camera_r = camera_in_body(
@@ -354,23 +354,9 @@ class Spool:
             raise ValueError("non-finite or invalid geometry")
         if (cal.width, cal.height) != (event["width"], event["height"]):
             raise ValueError("CameraInfo dimensions do not match image")
-        stamp_ns = event["ros_header_ns"]
-        first_stamp = self.origin_stamp if self.origin_stamp is not None else stamp_ns
-        timestamp = MIN_TIMESTAMP_MS + (stamp_ns - first_stamp) // 1_000_000
-        if timestamp <= self.last_timestamp or timestamp >= 2**32:
-            event["status"] = "nonmonotonic_ros_stamp"
-            return
-        yuyv_name = f"yuyv/{self.published:08d}.yuyv"
         low_name = f"lowstate/{event['image_sequence']:08d}.cdr"
-        (self.session / yuyv_name).write_bytes(
-            nv12_to_yuyv(image.data, event["width"], event["height"], event["step"])
-        )
         (self.session / low_name).write_bytes(imu.value)
         event.update(
-            status="submitted",
-            native_frame=self.published,
-            timestamp_ms=timestamp,
-            yuyv_file=yuyv_name,
             lowstate_cdr_file=low_name,
             camera_info={
                 "ros_header_ns": camera.key,
@@ -409,6 +395,25 @@ class Spool:
                 if point_tf
                 else None,
             },
+        )
+        if not admit:
+            event["status"] = "native_queue_full"
+            return
+        stamp_ns = event["ros_header_ns"]
+        first_stamp = self.origin_stamp if self.origin_stamp is not None else stamp_ns
+        timestamp = MIN_TIMESTAMP_MS + (stamp_ns - first_stamp) // 1_000_000
+        if timestamp <= self.last_timestamp or timestamp >= 2**32:
+            event["status"] = "nonmonotonic_ros_stamp"
+            return
+        yuyv_name = f"yuyv/{self.published:08d}.yuyv"
+        (self.session / yuyv_name).write_bytes(
+            nv12_to_yuyv(image.data, event["width"], event["height"], event["step"])
+        )
+        event.update(
+            status="submitted",
+            native_frame=self.published,
+            timestamp_ms=timestamp,
+            yuyv_file=yuyv_name,
             manifest_ready_monotonic_ns=monotonic_ns(),
         )
         row = [
@@ -445,18 +450,21 @@ class Spool:
                         (self.session / raw_name).write_bytes(image.data)
                         event["nv12_file"] = raw_name
                         event["nv12_bytes"] = len(image.data)
-                        self.acknowledge()
-                        if self.published - self.completed >= self.max_inflight:
-                            event["status"] = "native_queue_full"
-                        elif event["ros_header_ns"] <= 0:
+                        if event["ros_header_ns"] <= 0:
                             event["status"] = "missing_ros_stamp"
                         else:
                             missing, aligned = self.inputs.align(event)
                             if missing:
                                 event.update(status="unmatched_input", missing=missing)
                             else:
+                                self.acknowledge()
+                                admit = (
+                                    self.published - self.completed < self.max_inflight
+                                )
                                 try:
-                                    self.model(event, image, aligned, manifest)
+                                    self.model(
+                                        event, image, aligned, manifest, admit=admit
+                                    )
                                 except ValueError as exc:
                                     event.update(
                                         status="invalid_input", detail=str(exc)
@@ -629,7 +637,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="new capture directory")
     parser.add_argument("--duration", type=positive_seconds, default=60.0)
-    parser.add_argument("--max-inflight", type=positive_count, default=16)
+    parser.add_argument(
+        "--max-inflight",
+        type=positive_count,
+        default=2,
+        help="maximum pending native frames (default: %(default)s)",
+    )
     parser.add_argument("--drain-timeout", type=positive_seconds, default=30.0)
     parser.add_argument("--image-topic", default=IMAGE)
     parser.add_argument(

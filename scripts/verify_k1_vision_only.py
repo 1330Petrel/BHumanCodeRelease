@@ -54,6 +54,8 @@ def verify_pixels(row, manifest, directory):
     nv12 = payload(directory, row["nv12_file"], step * height * 3 // 2)
     if nv12.stat().st_size != row["nv12_bytes"]:
         raise ValueError(f"invalid NV12 metadata for image {row['image_sequence']}")
+    if row.get("lowstate_cdr_file"):
+        payload(directory, row["lowstate_cdr_file"])
     if manifest is None:
         return
     if (
@@ -73,8 +75,6 @@ def verify_pixels(row, manifest, directory):
             or line[1::2] != planes[chroma : chroma + width]
         ):
             raise ValueError(f"YUYV differs from archived NV12: {row['yuyv_file']}")
-    if row.get("lowstate_cdr_file"):
-        payload(directory, row["lowstate_cdr_file"])
 
 
 def quantiles(values):
@@ -191,6 +191,7 @@ def inspect(directory):
     return {
         "session": str(directory),
         "archived_images": sum(bool(row.get("nv12_file")) for row in frames),
+        "aligned_images": sum(bool(row.get("camera_geometry")) for row in frames),
         "image_status": dict(Counter(row["status"] for row in frames)),
         "submitted_frames": len(submitted),
         "detector_frames": sum(row["detector_ran"] for row in results["detections"]),
