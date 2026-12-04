@@ -55,8 +55,10 @@ void MotionRobotHealthProvider::update(MotionRobotHealth& motionRobotHealth)
       if(motionRobotHealth.motionFramesDropped * Global::getSettings().motionCycleTime > bodyDisconnectThreshold)
       {
         motionRobotHealth.frameLostStatus = MotionRobotHealth::bodyDisconnect;
+        // Mark2: no siren while the robot is unstiff (startup, emergency, limp); a gap in body data
+        // is harmless then. It still sounds while B-Human actively controls the motors.
         if(SystemCall::getMode() == SystemCall::physicalRobot && theFrameInfo.getTimeSince(bodyDisconnectTimestamp) > bodyDisconnectWarningTime &&
-           executionTimes > executionTimesThreshold)
+           executionTimes > executionTimesThreshold && theGameState.playerState != GameState::unstiff)
         {
           bodyDisconnectTimestamp = theFrameInfo.time;
           ANNOTATION("MotionRobotHealthProvider", "No body connection for " << theFrameInfo.getTimeSince(lastFrameTime) << "ms");

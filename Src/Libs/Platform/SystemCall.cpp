@@ -41,7 +41,7 @@
 
 bool SystemCall::isMuted = false;
 
-const char* SystemCall::getHostName()
+static const char* getRealHostName()
 {
   static const char* hostname = 0;
   if(!hostname)
@@ -53,18 +53,31 @@ const char* SystemCall::getHostName()
   return hostname;
 }
 
+const char* SystemCall::getHostName()
+{
+  // BHUMAN_ROBOT_NAME lets a shared robot keep its system hostname while
+  // B-Human uses its own robot name (see Install/Files/bin/bhuman).
+  static const char* name = 0;
+  if(!name)
+  {
+    const char* override = std::getenv("BHUMAN_ROBOT_NAME");
+    name = override && *override ? override : getRealHostName();
+  }
+  return name;
+}
+
 const char* SystemCall::getHostAddr()
 {
   static const char* hostaddr = 0;
   if(!hostaddr)
   {
     static char buf[INET_ADDRSTRLEN];
-    hostent* hostAddr = static_cast<hostent*>(gethostbyname(getHostName()));
+    hostent* hostAddr = static_cast<hostent*>(gethostbyname(getRealHostName()));
     if(hostAddr && *hostAddr->h_addr_list)
       inet_ntop(AF_INET, *hostAddr->h_addr_list, buf, INET_ADDRSTRLEN);
     else
     {
-      hostAddr = static_cast<hostent*>(gethostbyname((std::string(getHostName()) + ".local").c_str()));
+      hostAddr = static_cast<hostent*>(gethostbyname((std::string(getRealHostName()) + ".local").c_str()));
       if(hostAddr && *hostAddr->h_addr_list)
         inet_ntop(AF_INET, *hostAddr->h_addr_list, buf, INET_ADDRSTRLEN);
       else

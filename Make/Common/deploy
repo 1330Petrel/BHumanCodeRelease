@@ -73,8 +73,10 @@ copy()
   echo "updating wireless profiles"
   rsync --del --exclude=.* --exclude=default --chmod=u+rw,go+r,Dugo+x -zrce "ssh $SSHOPTIONS" ../../Install/Profiles/. $TARGET_USER@$REMOTE:/home/$TARGET_USER/Profiles
 
-  #check if PROFILE is existent
-  if [ ! -r "../../Install/Profiles/$PROFILE" ]; then
+  #check if PROFILE is existent (no -w: leave the robot's network alone)
+  if [ -z "$PROFILE" ]; then
+    echo "no wireless profile given, network left unchanged"
+  elif [ ! -r "../../Install/Profiles/$PROFILE" ]; then
     echo "wireless profile \"$PROFILE\" is not existent, that profile is not activated" >&2
   else
     RESULT=`ssh $SSHOPTIONS $TARGET_USER@$REMOTE "/home/$TARGET_USER/bin/setprofile $PROFILE"`
@@ -112,7 +114,7 @@ copy()
 
   # set playback volume
   echo "setting volume to $VOLUME%"
-  ssh $SSHOPTIONS $TARGET_USER@$REMOTE "/home/$TARGET_USER/bin/setvolume $VOLUME"
+  ssh $SSHOPTIONS $TARGET_USER@$REMOTE "if [ -x /home/$TARGET_USER/bin/setvolume ]; then /home/$TARGET_USER/bin/setvolume $VOLUME; else echo 'setvolume not installed, volume left unchanged'; fi"
 
   # Modify timestamp of all configuration files
   ssh $SSHOPTIONS $TARGET_USER@$REMOTE "touch /home/$TARGET_USER/Config/Robots/*/cameraCalibration.cfg /home/$TARGET_USER/Config/Robots/*/imuCalibration.cfg"

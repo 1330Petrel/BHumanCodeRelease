@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -81,6 +82,35 @@ struct __attribute__((packed)) CalibPayload {
 };
 static_assert(sizeof(CalibPayload) == 490, "CalibPayload size mismatch");
 
+// Booster firmware 1.8.x runs its own cam_stream (v1.0.3-lr-isp) on the X5.
+// It uses the same magics but sends a longer calibration packet, and it packs
+// both rectified eyes into one frame on channel 0 (left on top, right below).
+// Layout decoded from the live stream of a K1 on firmware 1.8.1.2.
+struct __attribute__((packed)) CalibPayloadLR {
+    uint16_t width;                    // per-eye rectified width
+    uint16_t height;                   // per-eye rectified height
+    char     distortion_model[24];
+    uint8_t  d_num_l;
+    uint8_t  d_num_r;
+    double   l_fx, l_fy, l_cx, l_cy;
+    double   l_d[8];
+    double   r_fx, r_fy, r_cx, r_cy;
+    double   r_d[8];
+    double   R[9];
+    double   T[3];
+    double   R1[9];                    // rectification rotation, left
+    double   R2[9];                    // rectification rotation, right
+    uint16_t packed_width;             // size of the packed frame
+    uint16_t packed_height;
+    double   rect_l_fx, rect_l_fy, rect_l_cx, rect_l_cy;
+    double   rect_r_fx, rect_r_fy, rect_r_cx, rect_r_cy;
+    double   P1[12];                   // 3×4 projection, left
+    double   P2[12];                   // 3×4 projection, right
+    double   rect_baseline;            // metres
+    double   Q[16];
+};
+static_assert(sizeof(CalibPayloadLR) == 858, "CalibPayloadLR size mismatch");
+
 // ── recv helper ───────────────────────────────────────────────────────────────
 // Reads exactly `len` bytes.  Returns false on disconnect, error, or if
 // `running` goes false mid-read (checked after each short recv timeout).
@@ -121,6 +151,9 @@ struct CamStreamReceiver::Impl {
     StereoCalibration    calib_data{};
     RectifiedIntrinsics  rect_data{};
     std::atomic<bool>    calib_valid{false};
+
+    // Packed-frame geometry announced by a CalibPayloadLR (rx_thread only).
+    uint16_t packed_w{0}, packed_h{0};
 
     // Pairing state (only accessed from rx_thread)
     std::map<uint32_t, CamFrame> pending[2]; // pending[0]=left, pending[1]=right
@@ -205,6 +238,101 @@ struct CamStreamReceiver::Impl {
         if (calib_cb) calib_cb(sc);
     }
 
+    void handle_calib_lr(const CalibPayloadLR &cp) {
+        packed_w = cp.packed_width;
+        packed_h = cp.packed_height;
+
+        const bool finite = std::isfinite(cp.rect_l_fx) && std::isfinite(cp.rect_l_fy) &&
+                            std::isfinite(cp.rect_l_cx) && std::isfinite(cp.rect_l_cy) &&
+                            cp.rect_l_fx > 0.0 && cp.rect_l_fy > 0.0 &&
+                            cp.width > 0 && cp.height > 0;
+        if (!finite) {
+            // Seen when the X5 boots and misreads its EEPROM calibration: the
+            // vendor stream then sends NaN intrinsics and black frames.
+            fprintf(stderr,
+                    "[cam_stream_receiver] X5 calibration is invalid (fx=%f);"
+                    " ignoring it. Run 'sudo bhuman-mode camera-check' on the robot.\n",
+                    cp.rect_l_fx);
+            return;
+        }
+
+        StereoCalibration sc{};
+        sc.width  = cp.width;
+        sc.height = cp.height;
+        std::memcpy(sc.distortion_model, cp.distortion_model,
+                    sizeof(sc.distortion_model));
+        sc.distortion_model[sizeof(sc.distortion_model) - 1] = '\0';
+        sc.left.fx = cp.l_fx;  sc.left.fy = cp.l_fy;
+        sc.left.cx = cp.l_cx;  sc.left.cy = cp.l_cy;
+        sc.left.d_count = cp.d_num_l;
+        std::memcpy(sc.left.d, cp.l_d, sizeof(sc.left.d));
+        sc.right.fx = cp.r_fx;  sc.right.fy = cp.r_fy;
+        sc.right.cx = cp.r_cx;  sc.right.cy = cp.r_cy;
+        sc.right.d_count = cp.d_num_r;
+        std::memcpy(sc.right.d, cp.r_d, sizeof(sc.right.d));
+        std::memcpy(sc.R, cp.R, sizeof(sc.R));
+        std::memcpy(sc.T, cp.T, sizeof(sc.T));
+
+        RectifiedIntrinsics ri{};
+        ri.width    = cp.width;
+        ri.height   = cp.height;
+        ri.fx       = cp.rect_l_fx;
+        ri.fy       = cp.rect_l_fy;
+        ri.cx       = cp.rect_l_cx;
+        ri.cy       = cp.rect_l_cy;
+        ri.baseline = cp.rect_baseline;
+        std::memcpy(ri.Q, cp.Q, sizeof(ri.Q));
+
+        {
+            std::lock_guard<std::mutex> lk(calib_mu);
+            calib_data = sc;
+            rect_data  = ri;
+        }
+        calib_valid.store(true, std::memory_order_release);
+
+        fprintf(stderr,
+                "[cam_stream_receiver] packed calibration received: eye %ux%u"
+                "  packed %ux%u  fx=%.2f  fy=%.2f  cx=%.2f  cy=%.2f  baseline=%.4f m\n",
+                cp.width, cp.height, cp.packed_width, cp.packed_height,
+                ri.fx, ri.fy, ri.cx, ri.cy, ri.baseline);
+
+        if (calib_cb) calib_cb(sc);
+    }
+
+    void deliver(CamFrame f) {
+        stat_frames.fetch_add(1, std::memory_order_relaxed);
+        if (frame_cb) frame_cb(f);
+        try_pair(std::move(f));
+    }
+
+    // A packed frame holds the left eye on top of the right eye. Split it into
+    // two ordinary frames on channels 0 and 1.
+    bool is_packed(const CamFrame &f) const {
+        if (packed_w && packed_h)
+            return f.width == packed_w && f.height == packed_h;
+        return f.height > f.width && f.height % 4 == 0; // portrait = two stacked eyes
+    }
+
+    void deliver_packed(const CamFrame &f) {
+        const size_t w  = f.width;
+        const size_t H  = f.height;
+        const size_t eh = H / 2;
+        const uint8_t *y  = f.nv12.data();
+        const uint8_t *uv = y + w * H;
+        for (uint8_t eye = 0; eye < 2; ++eye) {
+            CamFrame e;
+            e.channel      = eye;
+            e.frame_id     = f.frame_id;
+            e.timestamp_ns = f.timestamp_ns;
+            e.width        = f.width;
+            e.height       = static_cast<uint16_t>(eh);
+            e.nv12.resize(w * eh * 3 / 2);
+            std::memcpy(e.nv12.data(), y + eye * w * eh, w * eh);
+            std::memcpy(e.nv12.data() + w * eh, uv + eye * w * (eh / 2), w * (eh / 2));
+            deliver(std::move(e));
+        }
+    }
+
     // Try to match the newly received frame with its partner.
     void try_pair(CamFrame frame) {
         const uint8_t  mine  = frame.channel;
@@ -276,7 +404,8 @@ struct CamStreamReceiver::Impl {
                     if (!recv_all(fd, &body, sizeof(body), running)) break;
 
                     if (body.channel > 1 || body.payload_len == 0 ||
-                        body.payload_len > MAX_PAYLOAD) {
+                        body.payload_len > MAX_PAYLOAD ||
+                        body.payload_len != static_cast<uint32_t>(body.width) * body.height * 3 / 2) {
                         fprintf(stderr,
                                 "[cam_stream_receiver] invalid frame header"
                                 " – resyncing\n");
@@ -294,14 +423,22 @@ struct CamStreamReceiver::Impl {
                     if (!recv_all(fd, f.nv12.data(), f.nv12.size(), running))
                         break;
 
-                    stat_frames.fetch_add(1, std::memory_order_relaxed);
-                    if (frame_cb) frame_cb(f);
-                    try_pair(std::move(f));
+                    if (is_packed(f))
+                        deliver_packed(f);
+                    else
+                        deliver(std::move(f));
 
                 } else if (magic == CALIB_MAGIC) {
                     uint32_t payload_len;
                     if (!recv_all(fd, &payload_len, sizeof(payload_len),
                                   running)) break;
+
+                    if (payload_len == sizeof(CalibPayloadLR)) {
+                        CalibPayloadLR cp;
+                        if (!recv_all(fd, &cp, sizeof(cp), running)) break;
+                        handle_calib_lr(cp);
+                        continue;
+                    }
 
                     if (payload_len != sizeof(CalibPayload)) {
                         fprintf(stderr,

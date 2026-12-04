@@ -80,29 +80,25 @@ void RobotHealthProvider::update(RobotHealth& robotHealth)
     robotHealth.memoryUsage = static_cast<unsigned char>(memoryUsage * 100.f);
     robotHealth.robotName = Global::getSettings().robotName;
 
-    //battery warning
-    if(lastBatteryLevel < robotHealth.batteryLevel)
-      batteryVoltageFalling = false;
-    else if(lastBatteryLevel > robotHealth.batteryLevel)
-      batteryVoltageFalling = true;
-    if(robotHealth.batteryLevel < batteryLow)
+    // Battery warning. An unknown level (SensorData::off, e.g. right after start) stays silent.
+    // Warnings are repeated every timeBetweenBatteryWarnings (twice as often when critical),
+    // but not while the level rises again (charging).
+    if(theSystemSensorData.batteryLevel != SensorData::off && robotHealth.batteryLevel < batteryLow)
     {
-      if(batteryVoltageFalling && theFrameInfo.getTimeSince(startBatteryLow) > 1000)
+      const bool critical = robotHealth.batteryLevel < batteryCritical;
+      const unsigned timeBetweenWarnings = critical ? timeBetweenBatteryWarnings / 2 : timeBetweenBatteryWarnings;
+      if((!batteryLevelAtLastWarning || theFrameInfo.getTimeSince(lastBatteryWarning) >= static_cast<int>(timeBetweenWarnings))
+         && (!batteryLevelAtLastWarning || robotHealth.batteryLevel <= batteryLevelAtLastWarning))
       {
         if(enableName)
           SystemCall::playSound(wavName.c_str());
-        if(robotHealth.batteryLevel != 0)
-          SystemCall::say("Low battery", true);
-        else
-          SystemCall::say("Unknown battery level", true);
-        // next warning in 90 seconds
-        startBatteryLow = theFrameInfo.time + 30000;
-        batteryVoltageFalling = false;
+        SystemCall::say(((critical ? "Battery critical, " : "Battery low, ") + std::to_string(robotHealth.batteryLevel) + " percent").c_str(), true);
+        lastBatteryWarning = theFrameInfo.time;
+        batteryLevelAtLastWarning = std::max(1, static_cast<int>(robotHealth.batteryLevel));
       }
     }
-    else if(startBatteryLow < theFrameInfo.time)
-      startBatteryLow = theFrameInfo.time;
-    lastBatteryLevel = robotHealth.batteryLevel;
+    else
+      batteryLevelAtLastWarning = 0;
     // temperature status warning
     robotHealth.maxJointTemperatureStatus = *std::max_element(theJointSensorData.status.begin(), theJointSensorData.status.end());
     if(robotHealth.maxJointTemperatureStatus > JointSensorData::regular)

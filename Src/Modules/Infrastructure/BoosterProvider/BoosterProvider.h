@@ -19,6 +19,7 @@
 #include "Representations/Configuration/JointCalibration.h"
 #include "Representations/Configuration/MotorParameters.h"
 #include "Representations/Infrastructure/FrameInfo.h"
+#include "Representations/Infrastructure/GameState.h"
 #include "Representations/Infrastructure/JointRequest.h"
 #include "Representations/Infrastructure/JoystickState.h"
 #include "Representations/Infrastructure/LEDRequest.h"
@@ -46,6 +47,7 @@
 MODULE(BoosterProvider,
 {,
   REQUIRES(FrameInfo),
+  USES(GameState),
   REQUIRES(JointCalibration),
   USES(JointRequest),
   USES(JointSensorData),
@@ -81,6 +83,7 @@ MODULE(BoosterProvider,
     (Angle) startHeadPitchTorque, /**< Start applying torque for the head pitch due to boosters joint clipping. */
     (float) headPitchTorqueDiff, /**< Use diff of head pitch target and startHeadPitchTorque times this factor to calculate torque. */
     (int)(5000) timeBetweenTemperatureUpdates, /**< Time between reading the CPU temperature (in ms). */
+    (int)(30000) noBodyConnectionTimeout, /**< Terminate (to be restarted) if no low state was ever received this long after start (in ms). */
   }),
 });
 
@@ -105,6 +108,15 @@ class BoosterProvider : public BoosterProviderBase, public Thread
   booster::robot::RobotMode robotMode = booster::robot::RobotMode::kCustom; /**< The current client mode of the robot. */
   booster_interface::msg::LowCmd lowCmd; /**< The current low level joint command. */
   size_t connectedJoints; /**< How many joints are connected? */
+  unsigned emergencySince = 0; /**< Real time when the current emergency (incl. the initial one after start) began (0 = no emergency). */
+  bool emergencyReasonSaid = false; /**< Was the reason for a lasting emergency already announced? */
+  bool holdF1Said = false; /**< Was "Hold F1 for control" already said in the current emergency? */
+  bool wirelessAddressSaid = false; /**< Was the Wi-Fi address already said since start? */
+  bool lowStateEverReceived = false; /**< Was a low state received at least once since start? */
+  bool restartRequested = false; /**< Was a restart requested, because there was no body connection? */
+  unsigned startTime = 0; /**< Real time when this module was created. */
+  bool batterySourceLogged = false; /**< Was the source of the battery level logged? */
+  bool batteryUnknownLogged = false; /**< Was it logged that the battery level is unknown? */
   bool armPositionsOK = false; /**< Are the arms correctly rotated after starting? */
   unsigned armPositionWarning = 0; /**< Arms are not correctly rotated and was said at this timestamp. */
   PixelTypes::RGBPixel ledState; /**< The current state of the leds. **/
@@ -193,6 +205,17 @@ class BoosterProvider : public BoosterProviderBase, public Thread
    * @return The temperature of the thermal zone.
    */
   float readTemperature(const size_t zone) const;
+
+  /**
+   * Publishes the state of the body connection to the main process (for /dev/shm/bhuman-state).
+   * @param lowStateReceived Was a low state received in this frame?
+   * @param connectedJoints The number of joints connected.
+   * @param robotMode The current mode of the robot.
+   */
+  void publishStatus(bool lowStateReceived, size_t connectedJoints, booster::robot::RobotMode robotMode);
+
+  /** Says the IPv4 address of the wireless interface digit by digit (or logs that there is none). */
+  void sayWirelessAddress();
 #endif
 
   /** Waits for the next data to arrive from the Booster robot (called by static method). */

@@ -11,11 +11,14 @@
  */
 
 #include "BoosterProvider.h"
+#include "BoosterStatus.h"
 #include "Framework/Settings.h"
 #include "Platform/File.h"
 #include "Platform/SystemCall.h"
 #include "Platform/Time.h"
 #ifdef TARGET_ROBOT
+#include <algorithm>
+#include <cstdio>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <unistd.h>
@@ -30,6 +33,8 @@ namespace Main
 {
   extern booster::robot::b1::B1LocoClient client;
   extern booster::robot::light::LightControlClient ledControl;
+  extern BoosterStatus* boosterStatus;
+  void requestRestart();
 }
 using namespace Main;
 #endif
@@ -66,6 +71,7 @@ BoosterProvider::BoosterProvider()
     // Force to set LEDs at least once.
     ledState.r = 1;
   }
+  startTime = std::max(1u, Time::getRealSystemTime());
   start(this, &BoosterProvider::dampingModeHandler);
 
   char zoneTemperaturePath[] = "/sys/devices/virtual/thermal/thermal_zone0/temp";
@@ -246,9 +252,30 @@ void BoosterProvider::robotStatusHandler(const booster_interface::msg::RobotStat
 {
   SYNC;
 
+  // Mark2: The state of charge (in %) of the first battery reporting one. Right after start, Booster reports
+  // soc = 0 until the BMS value arrived. This is treated as unknown (SensorData::off), not as empty.
   const std::vector<booster_interface::msg::RobotDdsBatteryStatus>& batteryStatuses = robotStatus.battery_vec();
-  if(!batteryStatuses.empty())
-    systemSensorData.batteryLevel = batteryStatuses.front().soc() * 0.01f;
+  const auto battery = std::find_if(batteryStatuses.begin(), batteryStatuses.end(),
+                                    [](const booster_interface::msg::RobotDdsBatteryStatus& battery) {return battery.soc() > 0.f;});
+  if(battery != batteryStatuses.end())
+  {
+    systemSensorData.batteryLevel = std::min(battery->soc(), 100.f) * 0.01f;
+    if(!batterySourceLogged)
+    {
+      std::printf("BoosterProvider: battery level from rt/device_gateway battery_vec[%d].soc: %.1f%%\n",
+                  static_cast<int>(battery - batteryStatuses.begin()), battery->soc());
+      batterySourceLogged = true;
+    }
+  }
+  else if(!batteryUnknownLogged && !batterySourceLogged)
+  {
+    if(batteryStatuses.empty())
+      std::printf("BoosterProvider: battery level unknown, rt/device_gateway has no battery_vec entries\n");
+    else
+      std::printf("BoosterProvider: battery level unknown, rt/device_gateway battery_vec[0] soc %.1f, voltage %.2f V\n",
+                  batteryStatuses.front().soc(), batteryStatuses.front().voltage());
+    batteryUnknownLogged = true;
+  }
 
   connectedJoints = 0;
   for(const booster_interface::msg::RobotDdsJointStatus& joint : robotStatus.joint_vec())
@@ -356,14 +383,132 @@ void BoosterProvider::waitForFrameData2()
     }
     if(canLeaveEmergencyMode)
     {
-      SystemCall::say("Body ready", true);
+      // Real state: low state received, all joints connected, Booster confirmed B-Human's custom mode,
+      // body unstiff. Holding the stand button works from now on.
+      SystemCall::say("Ready for stand", true);
+      std::printf("BoosterProvider: body under B-Human control, ready for stand\n");
       systemSensorData.emergencyMode = false;
     }
   }
+
+  // While in emergency (also right after start), announce the real state:
+  // - B-Human is connected to the body (low state, all joints) and Booster is in damping: "Hold F1 for control".
+  // - Otherwise, after 8 s, say what is missing.
+  const bool connectedAndDamping = lowStateReceived && connectedJoints == lowCmd.motor_cmd().size()
+                                   && robotMode == booster::robot::RobotMode::kDamping;
+  if(!systemSensorData.emergencyMode)
+  {
+    emergencySince = 0;
+    emergencyReasonSaid = false;
+    holdF1Said = false;
+  }
+  else if(!emergencySince)
+    emergencySince = std::max(1u, Time::getRealSystemTime());
+  else if(connectedAndDamping)
+  {
+    if(!holdF1Said)
+    {
+      SystemCall::say("Hold F1 for control", true);
+      std::printf("BoosterProvider: connected to body, Booster in damping, hold F1 for control\n");
+      holdF1Said = true;
+
+      // The robot has finished booting now. Tell once per start how to reach it.
+      if(!wirelessAddressSaid)
+      {
+        sayWirelessAddress();
+        wirelessAddressSaid = true;
+      }
+    }
+  }
+  else if(!emergencyReasonSaid && !holdF1Said && Time::getRealTimeSince(emergencySince) > 8000)
+  {
+    const char* reason = !lowStateReceived ? "Not ready, no low state"
+                         : connectedJoints != lowCmd.motor_cmd().size() ? "Not ready, joints missing"
+                         : robotMode == booster::robot::RobotMode::kUnknown ? "Not ready, no mode service"
+                         : robotMode != booster::robot::RobotMode::kCustom ? "Not ready, Booster has control"
+                         : "Not ready, waiting for body";
+    SystemCall::say(reason, true);
+    std::printf("BoosterProvider: %s (joints %zu/%zu, low state %d, mode %d)\n", reason, connectedJoints,
+                lowCmd.motor_cmd().size(), lowStateReceived ? 1 : 0, static_cast<int>(robotMode));
+    emergencyReasonSaid = true;
+  }
+
+  // Mark2: startup watchdog. If the body never sent a low state since start (e.g. DDS discovery
+  // failed while Booster restarted its services), B-Human can never control the robot. Fail
+  // visibly and terminate, so that systemd restarts it. Never done once a low state was received,
+  // i.e. the motors cannot have been driven by this process.
+  if(lowStateReceived)
+    lowStateEverReceived = true;
+  else if(!lowStateEverReceived && !restartRequested && Time::getRealTimeSince(startTime) > noBodyConnectionTimeout)
+  {
+    std::printf("BoosterProvider: no low state received within %d ms after start, terminating to be restarted\n", noBodyConnectionTimeout);
+    SystemCall::say("No body connection, restarting", true);
+    restartRequested = true;
+    requestRestart();
+  }
+
+  publishStatus(lowStateReceived, connectedJoints, robotMode);
 #else
   Thread::yield();
 #endif
 }
+
+#ifdef TARGET_ROBOT
+void BoosterProvider::publishStatus(bool lowStateReceived, size_t connectedJoints, booster::robot::RobotMode robotMode)
+{
+  BoosterStatus::Control control = BoosterStatus::starting;
+  if(!systemSensorData.emergencyMode)
+  {
+    control = BoosterStatus::ready;
+    for(size_t joint = 0; joint < lowCmd.motor_cmd().size(); ++joint)
+    {
+      const size_t index = jointMapping[joint];
+      if(theJointRequest.angles[index] != SensorData::off && theJointRequest.stiffnessData.stiffnesses[index] > 0)
+        control = BoosterStatus::active;
+    }
+  }
+  else if(!lowStateReceived)
+    control = lowStateEverReceived || Time::getRealTimeSince(startTime) > 8000 ? BoosterStatus::noLowState : BoosterStatus::starting;
+  else if(connectedJoints != lowCmd.motor_cmd().size())
+    control = BoosterStatus::jointsMissing;
+  else if(robotMode == booster::robot::RobotMode::kUnknown)
+    control = BoosterStatus::noModeService;
+  else if(robotMode == booster::robot::RobotMode::kDamping)
+    control = BoosterStatus::holdF1;
+  else if(robotMode != booster::robot::RobotMode::kCustom)
+    control = BoosterStatus::boosterHasControl;
+
+  boosterStatus->control.store(control, std::memory_order_relaxed);
+  boosterStatus->motionPhase.store(static_cast<int>(theMotionInfo.executedPhase), std::memory_order_relaxed);
+  boosterStatus->playerState.store(static_cast<int>(theGameState.playerState), std::memory_order_relaxed);
+  boosterStatus->heartbeat.fetch_add(1, std::memory_order_release);
+}
+
+void BoosterProvider::sayWirelessAddress()
+{
+  // The main process determines the address every 5 s, so that the motion thread does not have to.
+  // Only if it could not be read from there (e.g. no shared memory), it is determined here.
+  std::string address;
+  if(!boosterStatus->getPublishedWirelessAddress(address))
+    address = BoosterStatus::getWirelessAddress();
+  if(address.empty())
+  {
+    std::printf("BoosterProvider: no Wi-Fi address\n");
+    return;
+  }
+  std::printf("BoosterProvider: Wi-Fi address %s\n", address.c_str());
+
+  // Spell it out so that the speech synthesis does not read the parts as numbers.
+  static const char* digits[] = {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"};
+  std::string text = "Wireless address";
+  for(const char c : address)
+    if(c >= '0' && c <= '9')
+      text += std::string(" ") + digits[c - '0'];
+    else if(c == '.')
+      text += ", dot,";
+  SystemCall::say(text.c_str(), true);
+}
+#endif
 
 void BoosterProvider::finishFrame()
 {
