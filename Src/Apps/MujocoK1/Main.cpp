@@ -8,11 +8,13 @@
 #include "Framework/Module.h"
 #include "Framework/ModuleContainer.h"
 #include "Framework/Settings.h"
+#include "Math/Rotation.h"
 #include "MathBase/Random.h"
 #include "Platform/File.h"
 #include "Platform/SystemCall.h"
 #include "Platform/Time.h"
 #include "Representations/Communication/GameControllerData.h"
+#include "Representations/Configuration/BallSpecification.h"
 #include "Representations/Configuration/JointCalibration.h"
 #include "Representations/Configuration/MotorParameters.h"
 #include "Representations/Infrastructure/CameraImage.h"
@@ -25,12 +27,15 @@
 #include "Representations/Infrastructure/SensorData/KeyStates.h"
 #include "Representations/Infrastructure/SensorData/SystemSensorData.h"
 #include "Representations/Modeling/BallModel.h"
+#include "Representations/Modeling/RobotPose.h"
 #include "Representations/MotionControl/DampingState.h"
 #include "Representations/MotionControl/MotionInfo.h"
 #include "Representations/MotionControl/MotionRequest.h"
+#include "Representations/MotionControl/OdometryData.h"
 #include "Representations/Perception/BallPercepts/BallPercept.h"
 #include "Representations/Perception/ImagePreprocessing/CameraMatrix.h"
 #include "Representations/Perception/ObstaclePercepts/RobotPercept.h"
+#include "Representations/Sensing/FallDownState.h"
 #include "Streaming/FunctionList.h"
 #include "Streaming/InStreams.h"
 #include "Streaming/Global.h"
@@ -38,9 +43,11 @@
 #include "Threads/Motion.h"
 #include "Threads/Perception.h"
 
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -56,6 +63,10 @@ namespace
   {
     std::filesystem::path root;
     Vision vision = Vision::rgb;
+    unsigned cameraHz = 30;
+    bool touchlineBall = false;
+    bool diagnostics = false;
+    bool touchlineProtocol = false;
     unsigned team = 31;
     unsigned opponent = 32;
     unsigned player = 1;
@@ -143,6 +154,12 @@ namespace
     return active ? *active : startup;
   }
 
+  bool uprightForHeading(float roll, float pitch)
+  {
+    // Vertical component of the torso Z axis in the ground frame.
+    return std::cos(roll) * std::cos(pitch) > std::cos(pi_4);
+  }
+
   unsigned timestamp()
   {
     return active ? active->timestamp() : clockOrigin - 1;
@@ -162,6 +179,7 @@ namespace
 
 MODULE(MujocoK1Provider,
 {,
+  REQUIRES(BallSpecification),
   PROVIDES_WITHOUT_MODIFY(CameraImage),
   PROVIDES(CameraInfo),
   PROVIDES(CameraMatrix),
@@ -211,7 +229,7 @@ class MujocoK1Provider : public MujocoK1ProviderBase
     const Sample& data = sample();
     camera.width = 544;
     camera.height = 448;
-    camera.frameRate = 30;
+    camera.frameRate = static_cast<int>(options.cameraHz);
     constexpr std::array<float, 4> startupIntrinsics{420.f, 420.f, 272.f, 224.f};
     const auto& [fx, fy, cx, cy] = data.width == 0 ? startupIntrinsics : data.intrinsics;
     camera.opticalCenter = Vector2f(cx, cy);
@@ -236,11 +254,11 @@ class MujocoK1Provider : public MujocoK1ProviderBase
   void update(BallPercept& ball) override
   {
     ball = BallPercept();
+    ball.radiusOnField = theBallSpecification.radius;
     if(sample().ballStatus != 1)
       return;
     ball.status = BallPercept::seen;
     ball.positionOnField = 1000.f * Eigen::Map<const Vector2f>(sample().ball.data());
-    ball.radiusOnField = 95.f;
     ball.covarianceOnField = Matrix2f::Identity() * 2500.f;
   }
 
@@ -253,7 +271,8 @@ class MujocoK1Provider : public MujocoK1ProviderBase
     game.timeLastPacketReceived = timestamp();
     game.isTrueData = true;
     game.playersPerTeam = static_cast<uint8_t>(options.players);
-    game.competitionType = COMPETITION_TYPE_LARGE;
+    game.competitionType = options.location == "MField" ? COMPETITION_TYPE_MIDDLE :
+                           options.location == "SField" ? COMPETITION_TYPE_SMALL : COMPETITION_TYPE_LARGE;
     game.gamePhase = GAME_PHASE_NORMAL;
     game.state = static_cast<uint8_t>(data.gameState);
     game.setPlay = SET_PLAY_NONE;
@@ -313,6 +332,9 @@ MAKE_MODULE(MujocoK1Provider);
 
 class MujocoK1Motion : public Motion
 {
+  std::optional<Quaternionf> previousOrientation;
+  float heading = 0.f;
+  bool trackingTilt = false;
   unsigned lastTimestamp = 0;
   bool completed = false;
   bool initialized = false;
@@ -328,6 +350,41 @@ class MujocoK1Motion : public Motion
     return false;
   }
 
+  void beforeModules() override
+  {
+    Motion::beforeModules();
+    if(!active)
+      return;
+
+    const auto& [roll, pitch, yaw] = active->angle;
+    const Quaternionf orientation = Rotation::Euler::fromAngles(roll, pitch, yaw);
+    // Use the previous completed frame's state. Crossing the tilt threshold
+    // briefly while still picked up is not a recovery.
+    if(!uprightForHeading(roll, pitch))
+      trackingTilt = true;
+    else if(representation<FallDownState>("FallDownState").state == FallDownState::upright)
+      trackingTilt = false;
+
+    if(!trackingTilt || !previousOrientation)
+      heading = yaw;
+    else
+    {
+      // Near vertical pitch, roll and yaw can change together by large
+      // angles with almost no physical rotation, even before fall detection.
+      // Use the twist of the relative rotation about the ground Z axis.
+      Quaternionf turn;
+      Rotation::splitOffZRotation((orientation * previousOrientation->conjugate()).normalized(), turn);
+      heading = Angle::normalize(heading + Rotation::Euler::getZAngle(turn));
+    }
+    previousOrientation = orientation;
+
+    // The preview subtracts this offset from its own Euler decomposition.
+    // Preserve its normal upright path, translation and fall-state handling.
+    const float offset = Angle::normalize(Rotation::Euler::getZAngle(orientation) - heading);
+    auto& preview = static_cast<OdometryDataPreview&>(Blackboard::getInstance()["OdometryDataPreview"]);
+    preview.rotationOffsetAtStart = trackingTilt || std::abs(offset) > pi_2 ? offset : 0.f;
+  }
+
   void afterModules() override
   {
     if(!initialized)
@@ -337,6 +394,18 @@ class MujocoK1Motion : public Motion
     }
     if(!active)
       return;
+    if(options.diagnostics)
+    {
+      const auto& ball = representation<BallSpecification>("BallSpecification");
+      const auto& imu = representation<InertialSensorData>("InertialSensorData");
+      const auto& odometry = representation<OdometryData>("OdometryData");
+      const auto& fall = representation<FallDownState>("FallDownState");
+      const auto& preview = representation<OdometryDataPreview>("OdometryDataPreview");
+      std::fprintf(stderr, "K1 Motion step=%u time=%u yaw=%g odometry=%g radius=%g mass=%g roll=%g pitch=%g fall=%d offset=%g\n",
+                   active->step, representation<FrameInfo>("FrameInfo").time, float(imu.angle.z()),
+                   float(odometry.rotation), ball.radius, ball.mass, float(imu.angle.x()), float(imu.angle.y()),
+                   int(fall.state), float(preview.rotationOffsetAtStart));
+    }
     const auto& request = representation<JointRequest>("JointRequest");
     const auto& motors = representation<MotorParameters>("MotorParameters");
     const auto& calibration = representation<JointCalibration>("JointCalibration");
@@ -401,6 +470,13 @@ class MujocoK1Color : public Perception
     if(!active)
       return;
     const auto& percept = representation<BallPercept>("BallPercept");
+    if(options.diagnostics)
+    {
+      const auto& ball = representation<BallSpecification>("BallSpecification");
+      const auto& camera = representation<CameraInfo>("CameraInfo");
+      std::fprintf(stderr, "K1 Color step=%u hz=%d radius=%g mass=%g perceptRadius=%g\n",
+                   active->step, camera.frameRate, ball.radius, ball.mass, percept.radiusOnField);
+    }
     std::lock_guard lock(exchange.mutex);
     exchange.result.ballStatus = int(percept.status);
     exchange.result.ballX = percept.positionOnField.x() * 0.001f;
@@ -451,6 +527,15 @@ class MujocoK1Cognition : public Cognition
     const auto& frame = representation<FrameInfo>("FrameInfo");
     if(frame.time != active->timestamp())
       return;
+    if(options.diagnostics)
+    {
+      const auto& spec = representation<BallSpecification>("BallSpecification");
+      const auto& pose = representation<RobotPose>("RobotPose");
+      const auto& game = representation<GameControllerData>("GameControllerData");
+      std::fprintf(stderr, "K1 Cognition step=%u poseX=%g poseY=%g poseYaw=%g competition=%u radius=%g mass=%g\n",
+                   active->step, pose.translation.x(), pose.translation.y(), float(pose.rotation),
+                   unsigned(game.competitionType), spec.radius, spec.mass);
+    }
     const auto& request = representation<MotionRequest>("MotionRequest");
     const auto& ball = representation<BallModel>("BallModel");
     std::lock_guard lock(exchange.mutex);
@@ -597,11 +682,12 @@ namespace
 
   unsigned parseNumber(const std::string& value, unsigned maximum = 255)
   {
-    size_t consumed = 0;
-    const auto number = std::stoul(value, &consumed);
-    if(consumed != value.size() || number > maximum)
+    unsigned number = 0;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, number);
+    if(parsed.ec != std::errc() || parsed.ptr != end || number > maximum)
       throw std::runtime_error("invalid unsigned option value: " + value);
-    return static_cast<unsigned>(number);
+    return number;
   }
 
   void parseArgs(int argc, char** argv)
@@ -620,6 +706,22 @@ namespace
         options.vision = Vision::geometry;
       else if(option == "--vision" && value == "external")
         options.vision = Vision::external;
+      else if(option == "--camera-hz")
+      {
+        options.cameraHz = parseNumber(value);
+        if(!options.cameraHz || options.cameraHz > 1000 / motionStepMs)
+          throw std::runtime_error("--camera-hz must be in the range 1..100");
+      }
+      else if(option == "--ball-profile")
+      {
+        if(value != "default" && value != "touchline")
+          throw std::runtime_error("expected --ball-profile default or touchline");
+        options.touchlineBall = value == "touchline";
+      }
+      else if(option == "--protocol" && value == "touchline-v1")
+        options.touchlineProtocol = true;
+      else if(option == "--diagnostics" && (value == "on" || value == "off"))
+        options.diagnostics = value == "on";
       else if(option == "--team")
         options.team = parseNumber(value);
       else if(option == "--opponent-team")
@@ -635,9 +737,19 @@ namespace
       else if(option == "--active-players" || option == "--opponent-active-players")
       {
         auto& players = option == "--active-players" ? options.activePlayers : options.activeOpponents;
+        if(option == "--active-players" && value.empty())
+          throw std::runtime_error("--active-players cannot be empty");
+        players.clear();
+        if(value.ends_with(','))
+          throw std::runtime_error("trailing comma in " + option);
         std::istringstream roster(value);
         for(std::string number; std::getline(roster, number, ',');)
-          players.push_back(parseNumber(number));
+        {
+          const unsigned player = parseNumber(number);
+          if(std::find(players.begin(), players.end(), player) != players.end())
+            throw std::runtime_error("duplicate player in " + option);
+          players.push_back(player);
+        }
       }
       else if(option == "--side" && (value == "blue" || value == "red"))
         options.red = value == "red";
@@ -655,7 +767,9 @@ namespace
        std::any_of(options.activeOpponents.begin(), options.activeOpponents.end(), outsideRoster) ||
        std::find(options.activePlayers.begin(), options.activePlayers.end(), options.player) == options.activePlayers.end())
       throw std::runtime_error("active players must belong to the K1 roster and contain --player");
-    if(!std::filesystem::is_directory(options.root / "Config/Locations" / options.location))
+    if(options.location.empty() || options.location == "." || options.location == ".." ||
+       std::filesystem::path(options.location).has_parent_path() ||
+       !std::filesystem::is_directory(options.root / "Config/Locations" / options.location))
       throw std::runtime_error("unknown B-Human location: " + options.location);
   }
 }
@@ -670,6 +784,9 @@ int main(int argc, char** argv)
   try
   {
     parseArgs(argc, argv);
+    // Each simulated player runs a separate process. Keep the per-player pool small by default.
+    if(setenv("BH_ONNX_THREADS", "1", 0) != 0)
+      throw std::runtime_error("could not configure the ONNX thread pool");
     // Libraries also write to stdout. Reserve the inherited stream for replies.
     std::unique_ptr<std::FILE, decltype(&std::fclose)> wire(fdopen(dup(STDOUT_FILENO), "w"), &std::fclose);
     if(!wire || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
@@ -677,10 +794,19 @@ int main(int argc, char** argv)
     std::filesystem::current_path(options.root);
     FunctionList::execute();
     const Configuration config = loadConfig(options.root);
-    Settings settings("SimulatedK1", 0.01f, Settings::k1, options.team,
+    Settings settings("SimulatedK1", motionStepMs / 1000.f, Settings::k1, options.team,
                       options.red ? Settings::red : Settings::blue,
                       options.red ? Settings::red : Settings::blue,
                       options.player, options.location, "Default", 0);
+    if(options.touchlineBall)
+    {
+      // Search the simulation profile before location defaults. All native
+      // threads, including Color and Cognition, must use the same ball.
+      const auto profile = options.root / "Config/Scenarios/MujocoK1Touchline/K1";
+      if(!std::filesystem::is_regular_file(profile / "ballSpecification.cfg"))
+        throw std::runtime_error("missing Touchline ball specification");
+      settings.searchPath.insert(settings.searchPath.begin(), profile.string() + "/");
+    }
     File::setSearchPath(settings.searchPath);
     Time::initialize();
     Time::setSimulatedTime(true);
@@ -689,18 +815,36 @@ int main(int argc, char** argv)
       NativeRobot robot(settings, config);
       File::clearSearchPath();
       exchange.waitUntilInitialized();
-      if(std::fputs("READY\n", wire.get()) < 0 || std::fflush(wire.get()) != 0)
+      const char* ready = options.touchlineProtocol ? "READY touchline-v1\n" : "READY\n";
+      if(std::fputs(ready, wire.get()) < 0 || std::fflush(wire.get()) != 0)
         throw std::runtime_error("could not publish native readiness");
       unsigned previousStep = 0;
       unsigned previousSourceMs = 0;
       bool started = false;
+      double initialYaw = 0.;
       while(true)
       {
         auto next = std::make_shared<Sample>();
         if(!readSample(std::cin, *next, options.vision))
           break;
-        if(started && (next->step != previousStep + 1 || next->sourceMs != previousSourceMs + 10))
+        if(started && (next->step != previousStep + 1 || next->sourceMs != previousSourceMs + motionStepMs))
           throw std::runtime_error("expected consecutive steps on the 10 ms K1 source clock");
+        // Startup runs the graph with zero IMU yaw before READY. Make the first
+        // real STEP that same heading, even if the client sends world ZYX angles.
+        auto& [roll, pitch, yaw] = next->angle;
+        // An oblique recovery can end on the other ZYX branch. Once upright
+        // (torso Z within 45 degrees of vertical) the horizontal projection of
+        // the forward axis is well conditioned again. Canonicalize before
+        // anchoring, including when the first packet is already on that branch.
+        if(std::cos(pitch) < 0.f && uprightForHeading(roll, pitch))
+        {
+          roll = Angle::normalize(roll + pi);
+          pitch = Angle::normalize(pi - pitch);
+          yaw = Angle::normalize(yaw + pi);
+        }
+        if(!started)
+          initialYaw = yaw;
+        yaw = static_cast<float>(std::remainder(yaw - initialYaw, pi2));
         started = true;
         previousStep = next->step;
         Time::addSimulatedTime(int(next->sourceMs) - int(previousSourceMs));

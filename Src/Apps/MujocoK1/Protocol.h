@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Network/RoboCupGameControlData.h"
 #include "RobotParts/Joints.h"
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@ namespace MujocoK1
     external
   };
   constexpr unsigned clockOrigin = 100001;
+  constexpr unsigned motionStepMs = 10;
   constexpr size_t jointCount = Joints::numOfJoints - 1;
 
   inline Joints::Joint joint(size_t index)
@@ -88,6 +90,9 @@ namespace MujocoK1
     if(!std::getline(input, line))
       return false;
 
+    if(input.eof())
+      throw std::runtime_error("incomplete STEP header");
+
     std::istringstream header(line);
     std::string action;
     if(!(header >> action >> sample.step >> sample.sourceMs >> sample.gameState >> sample.kickingTeam >> sample.secondsRemaining >> sample.penalty >> sample.width >> sample.height) ||
@@ -103,7 +108,7 @@ namespace MujocoK1
       throw std::runtime_error("unexpected fields at the end of STEP");
 
     if(sample.sourceMs > unsigned(std::numeric_limits<int>::max()) - clockOrigin ||
-       sample.gameState > 4 || sample.kickingTeam > 255 || sample.penalty > 255 ||
+       sample.gameState > STATE_FINISHED || sample.kickingTeam > 255 || sample.penalty > PENALTY_SUBSTITUTE ||
        sample.secondsRemaining < std::numeric_limits<int16_t>::min() ||
        sample.secondsRemaining > std::numeric_limits<int16_t>::max() ||
        sample.footForce[0] < 0.f || sample.footForce[1] < 0.f ||
