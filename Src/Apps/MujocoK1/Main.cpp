@@ -66,6 +66,7 @@ namespace
     unsigned cameraHz = 30;
     bool touchlineBall = false;
     bool diagnostics = false;
+    bool touchlineProtocol = false;
     unsigned team = 31;
     unsigned opponent = 32;
     unsigned player = 1;
@@ -692,6 +693,8 @@ namespace
           throw std::runtime_error("expected --ball-profile default or touchline");
         options.touchlineBall = value == "touchline";
       }
+      else if(option == "--protocol" && value == "touchline-v1")
+        options.touchlineProtocol = true;
       else if(option == "--diagnostics" && (value == "on" || value == "off"))
         options.diagnostics = value == "on";
       else if(option == "--team")
@@ -787,7 +790,8 @@ int main(int argc, char** argv)
       NativeRobot robot(settings, config);
       File::clearSearchPath();
       exchange.waitUntilInitialized();
-      if(std::fputs("READY\n", wire.get()) < 0 || std::fflush(wire.get()) != 0)
+      const char* ready = options.touchlineProtocol ? "READY touchline-v1\n" : "READY\n";
+      if(std::fputs(ready, wire.get()) < 0 || std::fflush(wire.get()) != 0)
         throw std::runtime_error("could not publish native readiness");
       unsigned previousStep = 0;
       unsigned previousSourceMs = 0;
@@ -802,9 +806,20 @@ int main(int argc, char** argv)
           throw std::runtime_error("expected consecutive steps on the 10 ms K1 source clock");
         // Startup runs the graph with zero IMU yaw before READY. Make the first
         // real STEP that same heading, even if the client sends world ZYX angles.
+        auto& [roll, pitch, yaw] = next->angle;
+        // An oblique recovery can end on the other ZYX branch. Once upright
+        // (torso Z within 45 degrees of vertical) the horizontal projection of
+        // the forward axis is well conditioned again. Canonicalize before
+        // anchoring, including when the first packet is already on that branch.
+        if(std::cos(pitch) < 0.f && std::cos(roll) * std::cos(pitch) > std::cos(pi_4))
+        {
+          roll = Angle::normalize(roll + pi);
+          pitch = Angle::normalize(pi - pitch);
+          yaw = Angle::normalize(yaw + pi);
+        }
         if(!started)
-          initialYaw = next->angle[2];
-        next->angle[2] = static_cast<float>(std::remainder(next->angle[2] - initialYaw, pi2));
+          initialYaw = yaw;
+        yaw = static_cast<float>(std::remainder(yaw - initialYaw, pi2));
         started = true;
         previousStep = next->step;
         Time::addSimulatedTime(int(next->sourceMs) - int(previousSourceMs));

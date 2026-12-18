@@ -82,7 +82,10 @@ other.
 
 ## RGB stream
 
-Wait for `READY\n` on stdout. Write one ASCII header terminated by LF and
+The Touchline runner requests `--protocol touchline-v1` and waits for
+`READY touchline-v1\n`. This confirms the executable supports the matching
+heading, MField and perception contracts. Existing clients that omit this
+option still receive `READY\n`. Write one ASCII header terminated by LF and
 the optional image payload to stdin, flush, then read one `JOINTS` line.
 Keep stderr separate for diagnostics. Close stdin at a frame boundary and
 wait for exit code 0. An invalid request terminates the controller with an
@@ -128,7 +131,9 @@ Use a continuous Euler branch through vertical pitch. At ±π/2 hold the
 previous yaw (zero on the first sample) and encode the remaining rotation
 in roll. When the native quaternion decomposition selects the opposite
 branch or resets yaw at vertical pitch, the simulator aligns the preview
-offset to the supplied heading. Native odometry still defers turns while
+offset to the supplied heading. Once the torso returns within 45° of upright,
+use the projected forward axis to resolve the equivalent ZYX representation.
+This also handles a recovery ending on the opposite heading. Native odometry still defers turns while
 the robot is falling or fallen.
 
 The ground frame uses the soles’ midpoint in XY projected onto the rendered

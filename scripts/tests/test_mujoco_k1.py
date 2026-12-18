@@ -197,6 +197,34 @@ class MujocoK1Test(unittest.TestCase):
                     self.assertAlmostEqual(current["odometry"], expected, delta=1e-5)
                 self.assertAlmostEqual(motion[-1]["odometry"], 0.1, delta=1e-5)
 
+    def test_upright_recovery_uses_the_physical_forward_axis(self):
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                # Pitch through vertical and recover by rolling over, ending
+                # upright and heading the opposite way. Do not retrace the fall.
+                poses = [(0., sign * math.radians(i)) for i in range(91)]
+                poses.extend((math.radians(i), sign * math.radians(90 + i / 2)) for i in range(1, 181))
+                poses.extend([poses[-1]] * 20)
+                diagnostics = {}
+                self.run_controller(
+                    b"".join(step(i, roll=r, pitch=p, camera=i % 5 == 0) for i, (r, p) in enumerate(poses)),
+                    "--location", "MField", "--camera-hz", "20", diagnostics=diagnostics,
+                )
+                end = diagnostics["Motion", len(poses) - 1]
+                self.assertAlmostEqual(abs(end["odometry"]), math.pi, delta=1e-5)
+                self.assertAlmostEqual(abs(end["yaw"]), math.pi, delta=1e-5)
+                # The same upright orientation expressed two different ways at startup.
+                diagnostics = {}
+                self.run_controller(step(0, roll=math.pi, pitch=sign * math.pi, yaw=.4)
+                                    + step(1, yaw=.5 - math.pi), diagnostics=diagnostics)
+                self.assertAlmostEqual(diagnostics["Motion", 0]["odometry"], 0., delta=1e-5)
+                self.assertAlmostEqual(diagnostics["Motion", 1]["odometry"], .1, delta=1e-5)
+
+    def test_versioned_handshake_is_opt_in(self):
+        self.assertEqual(self.run_controller(b"", "--protocol", "touchline-v1"), [b"READY touchline-v1"])
+        self.assertEqual(self.run_controller(b""), [b"READY"])
+        self.assertEqual(self.run_controller(b"", "--protocol", "unsupported", error=b"--protocol"), [])
+
     def test_onnx_thread_override_changes_the_live_pool(self):
         def threads(budget):
             env = os.environ.copy()
