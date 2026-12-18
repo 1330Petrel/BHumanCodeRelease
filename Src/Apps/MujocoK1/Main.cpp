@@ -8,11 +8,13 @@
 #include "Framework/Module.h"
 #include "Framework/ModuleContainer.h"
 #include "Framework/Settings.h"
+#include "Math/Rotation.h"
 #include "MathBase/Random.h"
 #include "Platform/File.h"
 #include "Platform/SystemCall.h"
 #include "Platform/Time.h"
 #include "Representations/Communication/GameControllerData.h"
+#include "Representations/Configuration/BallSpecification.h"
 #include "Representations/Configuration/JointCalibration.h"
 #include "Representations/Configuration/MotorParameters.h"
 #include "Representations/Infrastructure/CameraImage.h"
@@ -25,12 +27,15 @@
 #include "Representations/Infrastructure/SensorData/KeyStates.h"
 #include "Representations/Infrastructure/SensorData/SystemSensorData.h"
 #include "Representations/Modeling/BallModel.h"
+#include "Representations/Modeling/RobotPose.h"
 #include "Representations/MotionControl/DampingState.h"
 #include "Representations/MotionControl/MotionInfo.h"
 #include "Representations/MotionControl/MotionRequest.h"
+#include "Representations/MotionControl/OdometryData.h"
 #include "Representations/Perception/BallPercepts/BallPercept.h"
 #include "Representations/Perception/ImagePreprocessing/CameraMatrix.h"
 #include "Representations/Perception/ObstaclePercepts/RobotPercept.h"
+#include "Representations/Sensing/FallDownState.h"
 #include "Streaming/FunctionList.h"
 #include "Streaming/InStreams.h"
 #include "Streaming/Global.h"
@@ -60,6 +65,7 @@ namespace
     Vision vision = Vision::rgb;
     unsigned cameraHz = 30;
     bool touchlineBall = false;
+    bool diagnostics = false;
     unsigned team = 31;
     unsigned opponent = 32;
     unsigned player = 1;
@@ -166,6 +172,7 @@ namespace
 
 MODULE(MujocoK1Provider,
 {,
+  REQUIRES(BallSpecification),
   PROVIDES_WITHOUT_MODIFY(CameraImage),
   PROVIDES(CameraInfo),
   PROVIDES(CameraMatrix),
@@ -240,11 +247,11 @@ class MujocoK1Provider : public MujocoK1ProviderBase
   void update(BallPercept& ball) override
   {
     ball = BallPercept();
+    ball.radiusOnField = theBallSpecification.radius;
     if(sample().ballStatus != 1)
       return;
     ball.status = BallPercept::seen;
     ball.positionOnField = 1000.f * Eigen::Map<const Vector2f>(sample().ball.data());
-    ball.radiusOnField = 95.f;
     ball.covarianceOnField = Matrix2f::Identity() * 2500.f;
   }
 
@@ -257,7 +264,8 @@ class MujocoK1Provider : public MujocoK1ProviderBase
     game.timeLastPacketReceived = timestamp();
     game.isTrueData = true;
     game.playersPerTeam = static_cast<uint8_t>(options.players);
-    game.competitionType = COMPETITION_TYPE_LARGE;
+    game.competitionType = options.location == "MField" ? COMPETITION_TYPE_MIDDLE :
+                           options.location == "SField" ? COMPETITION_TYPE_SMALL : COMPETITION_TYPE_LARGE;
     game.gamePhase = GAME_PHASE_NORMAL;
     game.state = static_cast<uint8_t>(data.gameState);
     game.setPlay = SET_PLAY_NONE;
@@ -332,6 +340,25 @@ class MujocoK1Motion : public Motion
     return false;
   }
 
+  void beforeModules() override
+  {
+    Motion::beforeModules();
+    if(!active)
+      return;
+
+    // The native preview subtracts this offset from its quaternion-derived yaw.
+    // That Euler branch can switch by pi across a vertical pitch or drop yaw at
+    // lock. Align it with the simulator's continuous ZYX branch before the
+    // preview runs, leaving its translation and fall-state handling intact.
+    const auto& [roll, pitch, yaw] = active->angle;
+    const float nativeYaw = Rotation::Euler::getZAngle(Rotation::Euler::fromAngles(roll, pitch, yaw));
+    const float offset = Angle::normalize(nativeYaw - yaw);
+    // getZAngle returns exactly zero at lock. Away from it the two Euler
+    // solutions differ by pi. Ignore ordinary round-trip error.
+    auto& preview = static_cast<OdometryDataPreview&>(Blackboard::getInstance()["OdometryDataPreview"]);
+    preview.rotationOffsetAtStart = nativeYaw == 0.f || std::abs(offset) > pi_2 ? offset : 0.f;
+  }
+
   void afterModules() override
   {
     if(!initialized)
@@ -341,6 +368,18 @@ class MujocoK1Motion : public Motion
     }
     if(!active)
       return;
+    if(options.diagnostics)
+    {
+      const auto& ball = representation<BallSpecification>("BallSpecification");
+      const auto& imu = representation<InertialSensorData>("InertialSensorData");
+      const auto& odometry = representation<OdometryData>("OdometryData");
+      const auto& fall = representation<FallDownState>("FallDownState");
+      const auto& preview = representation<OdometryDataPreview>("OdometryDataPreview");
+      std::fprintf(stderr, "K1 Motion step=%u time=%u yaw=%g odometry=%g radius=%g mass=%g roll=%g pitch=%g fall=%d offset=%g\n",
+                   active->step, representation<FrameInfo>("FrameInfo").time, float(imu.angle.z()),
+                   float(odometry.rotation), ball.radius, ball.mass, float(imu.angle.x()), float(imu.angle.y()),
+                   int(fall.state), float(preview.rotationOffsetAtStart));
+    }
     const auto& request = representation<JointRequest>("JointRequest");
     const auto& motors = representation<MotorParameters>("MotorParameters");
     const auto& calibration = representation<JointCalibration>("JointCalibration");
@@ -405,6 +444,13 @@ class MujocoK1Color : public Perception
     if(!active)
       return;
     const auto& percept = representation<BallPercept>("BallPercept");
+    if(options.diagnostics)
+    {
+      const auto& ball = representation<BallSpecification>("BallSpecification");
+      const auto& camera = representation<CameraInfo>("CameraInfo");
+      std::fprintf(stderr, "K1 Color step=%u hz=%d radius=%g mass=%g perceptRadius=%g\n",
+                   active->step, camera.frameRate, ball.radius, ball.mass, percept.radiusOnField);
+    }
     std::lock_guard lock(exchange.mutex);
     exchange.result.ballStatus = int(percept.status);
     exchange.result.ballX = percept.positionOnField.x() * 0.001f;
@@ -455,6 +501,15 @@ class MujocoK1Cognition : public Cognition
     const auto& frame = representation<FrameInfo>("FrameInfo");
     if(frame.time != active->timestamp())
       return;
+    if(options.diagnostics)
+    {
+      const auto& spec = representation<BallSpecification>("BallSpecification");
+      const auto& pose = representation<RobotPose>("RobotPose");
+      const auto& game = representation<GameControllerData>("GameControllerData");
+      std::fprintf(stderr, "K1 Cognition step=%u poseX=%g poseY=%g poseYaw=%g competition=%u radius=%g mass=%g\n",
+                   active->step, pose.translation.x(), pose.translation.y(), float(pose.rotation),
+                   unsigned(game.competitionType), spec.radius, spec.mass);
+    }
     const auto& request = representation<MotionRequest>("MotionRequest");
     const auto& ball = representation<BallModel>("BallModel");
     std::lock_guard lock(exchange.mutex);
@@ -637,6 +692,8 @@ namespace
           throw std::runtime_error("expected --ball-profile default or touchline");
         options.touchlineBall = value == "touchline";
       }
+      else if(option == "--diagnostics" && (value == "on" || value == "off"))
+        options.diagnostics = value == "on";
       else if(option == "--team")
         options.team = parseNumber(value);
       else if(option == "--opponent-team")
@@ -652,6 +709,9 @@ namespace
       else if(option == "--active-players" || option == "--opponent-active-players")
       {
         auto& players = option == "--active-players" ? options.activePlayers : options.activeOpponents;
+        if(option == "--active-players" && value.empty())
+          throw std::runtime_error("--active-players cannot be empty");
+        players.clear();
         if(value.ends_with(','))
           throw std::runtime_error("trailing comma in " + option);
         std::istringstream roster(value);
@@ -732,6 +792,7 @@ int main(int argc, char** argv)
       unsigned previousStep = 0;
       unsigned previousSourceMs = 0;
       bool started = false;
+      double initialYaw = 0.;
       while(true)
       {
         auto next = std::make_shared<Sample>();
@@ -739,6 +800,11 @@ int main(int argc, char** argv)
           break;
         if(started && (next->step != previousStep + 1 || next->sourceMs != previousSourceMs + motionStepMs))
           throw std::runtime_error("expected consecutive steps on the 10 ms K1 source clock");
+        // Startup runs the graph with zero IMU yaw before READY. Make the first
+        // real STEP that same heading, even if the client sends world ZYX angles.
+        if(!started)
+          initialYaw = next->angle[2];
+        next->angle[2] = static_cast<float>(std::remainder(next->angle[2] - initialYaw, pi2));
         started = true;
         previousStep = next->step;
         Time::addSimulatedTime(int(next->sourceMs) - int(previousSourceMs));

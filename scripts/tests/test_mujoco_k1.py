@@ -1,7 +1,9 @@
 """Exercise the Linux MujocoK1 binary with synthetic, offline sensor frames."""
 
 import math
+import os
 from pathlib import Path
+import select
 import subprocess
 import unittest
 
@@ -11,14 +13,22 @@ CONTROLLER = ROOT / "Build/Linux/MujocoK1/Develop/MujocoK1"
 # Include a newline byte to catch reads that treat image data as lines.
 IMAGE = bytes((10, 128, 16, 128)) + bytes((16, 128, 16, 128)) * (544 * 448 // 2 - 1)
 
+# Never fall back to the host network if user namespaces are disabled.
+COMMAND = [
+    "unshare", "-Urn", "sh", "-ec", 'ip link set lo up; exec "$@"', "sh",
+    CONTROLLER, "--root", ROOT, "--seed", "123",
+]
 
-def step(index, *, camera=False, ball_status=-1, penalty=0, source_ms=None):
+
+def step(index, *, camera=False, ball_status=-1, penalty=0, source_ms=None,
+         roll=0, pitch=0, yaw=0, gyro=(0, 0, 0)):
     fields = [
         "STEP", index, index * 10 if source_ms is None else source_ms, 3, 31, 600, penalty,
         *((544, 448) if camera else (0, 0)), 420, 420, 272, 224,
         40, 0, 860, 1, 0, 0, 0, 1, 0, 0, 0, 1,
-        0, 0, ball_status, 60, 60,
-        0, 0, 9.81, 0, 0, 0, 0, 0, 0,
+        2 if ball_status == 1 else 0, 0, ball_status, 60, 60,
+        -9.81 * math.sin(pitch), 9.81 * math.cos(pitch) * math.sin(roll), 9.81 * math.cos(pitch) * math.cos(roll),
+        *gyro, roll, pitch, yaw,
         *([0] * (3 * 22)),
     ]
     header = (" ".join(map(str, fields)) + "\n").encode("ascii")
@@ -27,13 +37,11 @@ def step(index, *, camera=False, ball_status=-1, penalty=0, source_ms=None):
 
 @unittest.skipUnless(CONTROLLER.is_file(), "build MujocoK1 Develop on Linux first")
 class MujocoK1Test(unittest.TestCase):
-    def run_controller(self, data, *options, error=None):
-        # Never fall back to the host network if user namespaces are disabled.
+    def run_controller(self, data, *options, error=None, diagnostics=None):
+        if diagnostics is not None:
+            options += ("--diagnostics", "on")
         result = subprocess.run(
-            [
-                "unshare", "-Urn", "sh", "-ec", 'ip link set lo up; exec "$@"', "sh",
-                CONTROLLER, "--root", ROOT, "--vision", "rgb", "--seed", "123", *options,
-            ],
+            [*COMMAND, *options],
             cwd=ROOT.parent,
             input=data,
             capture_output=True,
@@ -42,16 +50,34 @@ class MujocoK1Test(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if error is None else 1, result.stderr)
         if error is not None:
             self.assertIn(error, result.stderr)
+        for line in result.stderr.splitlines():
+            if line.startswith(b"K1 "):
+                self.assertIsNotNone(diagnostics, "diagnostics must be opt-in")
+                _, thread, *fields = line.decode("ascii").split()
+                values = dict(field.split("=") for field in fields)
+                key = thread, int(values.pop("step"))
+                self.assertNotIn(key, diagnostics)
+                diagnostics[key] = {name: float(value) for name, value in values.items()}
         return result.stdout.splitlines()
 
+    def check_config(self, diagnostics, hz, radius, mass, competition):
+        for thread in ("Motion", "Color", "Cognition"):
+            self.assertEqual(diagnostics[thread, 0]["radius"], radius)
+            self.assertAlmostEqual(diagnostics[thread, 0]["mass"], mass)
+        self.assertEqual(diagnostics["Color", 0]["hz"], hz)
+        self.assertEqual(diagnostics["Cognition", 0]["competition"], competition)
+
     def test_rgb_20_hz_with_empty_opponents(self):
+        diagnostics = {}
         stream = b"".join(step(i, camera=i % 5 == 0) for i in range(11))
         lines = self.run_controller(
             stream,
             "--camera-hz", "20", "--ball-profile", "touchline", "--location", "MField", "--side", "blue",
             "--team", "31", "--opponent-team", "32", "--players", "5", "--player", "2",
             "--active-players", "1,2,3,4,5", "--opponent-active-players", "",
+            diagnostics=diagnostics,
         )
+        self.check_config(diagnostics, hz=20, radius=110, mass=0.41, competition=1)
         self.assertEqual(lines[0], b"READY")
         self.assertEqual(len(lines), 12)
         for i, line in enumerate(lines[1:]):
@@ -66,13 +92,144 @@ class MujocoK1Test(unittest.TestCase):
             self.assertTrue(all(float(n) > 0 for n in row[99:]))
 
     def test_default_rate_with_sparse_red_roster(self):
+        diagnostics = {}
         lines = self.run_controller(
             b"".join(step(i, camera=i in (0, 4, 7)) for i in range(8)),
             "--side", "red", "--team", "32", "--opponent-team", "31",
             "--player", "3", "--active-players", "1,3", "--opponent-active-players", "2,5",
+            diagnostics=diagnostics,
         )
+        self.check_config(diagnostics, hz=30, radius=95, mass=0.3, competition=2)
         self.assertEqual(lines[0], b"READY")
         self.assertEqual([int(row.split()[10]) for row in lines[1:]], [0, 0, 0, 0, 40, 40, 40, 70])
+
+    def test_injected_ball_uses_the_loaded_specification(self):
+        for vision in ("geometry", "external"):
+            for profile, radius, mass in (("default", 95, 0.3), ("touchline", 110, 0.41)):
+                with self.subTest(vision=vision, profile=profile):
+                    diagnostics = {}
+                    lines = self.run_controller(
+                        step(0, camera=vision == "external", ball_status=1) + step(1, ball_status=0),
+                        "--vision", vision, "--location", "SField", "--ball-profile", profile,
+                        diagnostics=diagnostics,
+                    )
+                    self.check_config(diagnostics, hz=30, radius=radius, mass=mass, competition=0)
+                    self.assertEqual(diagnostics["Color", 0]["perceptRadius"], radius)
+                    self.assertEqual(diagnostics["Color", 1]["perceptRadius"], radius)
+                    self.assertEqual(lines[2].split()[7], b"0")
+                    self.assertEqual(list(map(float, lines[1].split()[7:10])), [1, 2, 0])
+
+    def test_first_step_sets_heading_even_before_the_first_image(self):
+        def trace(headings):
+            diagnostics = {}
+            self.run_controller(
+                b"".join(step(i, yaw=math.radians(yaw), camera=i > 0) for i, yaw in enumerate(headings)),
+                "--location", "MField", diagnostics=diagnostics,
+            )
+            return diagnostics
+
+        angles = [0, -1, -3, -4]
+        local = trace(angles)
+        world = trace([-178, -179, 179, 178])
+        for i, angle in enumerate(angles):
+            motion = world["Motion", i]
+            self.assertEqual(motion["time"], 100001 + i * 10)
+            self.assertAlmostEqual(motion["yaw"], math.radians(angle), delta=1e-6)
+            self.assertAlmostEqual(motion["odometry"], math.radians(angle), delta=1e-6)
+            if i:
+                for field in ("poseX", "poseY", "poseYaw"):
+                    self.assertAlmostEqual(world["Cognition", i][field], local["Cognition", i][field], delta=1e-4)
+
+    def test_ordinary_full_turn_keeps_the_native_preview_offset_zero(self):
+        headings = [math.radians(degrees) for degrees in range(0, 361, 5)]
+        diagnostics = {}
+        self.run_controller(
+            b"".join(step(i, roll=0.25, pitch=-0.3, yaw=yaw) for i, yaw in enumerate(headings)),
+            diagnostics=diagnostics,
+        )
+        for i, yaw in enumerate(headings):
+            motion = diagnostics["Motion", i]
+            self.assertEqual(motion["offset"], 0)
+            self.assertAlmostEqual(math.remainder(motion["odometry"] - yaw, math.tau), 0, delta=1e-5)
+
+    def test_vertical_starts_and_crossings_keep_the_simulator_heading(self):
+        for sign in (-1, 1):
+            for initial_image in (False, True):
+                with self.subTest(sign=sign, initial_image=initial_image):
+                    pitches = [sign * math.radians(d) for d in (90, 89, 90, 91, 95, 90, 85, 0)]
+                    diagnostics = {}
+                    lines = self.run_controller(
+                        b"".join(step(i, camera=initial_image or i > 0, roll=0.25, pitch=p, yaw=0.1 if i else 0)
+                                 for i, p in enumerate(pitches)),
+                        "--location", "MField", diagnostics=diagnostics,
+                    )
+                    self.assertEqual(len(lines), len(pitches) + 1)
+                    for i, pitch in enumerate(pitches):
+                        motion = diagnostics["Motion", i]
+                        self.assertAlmostEqual(motion["roll"], 0.25)
+                        self.assertAlmostEqual(motion["pitch"], pitch, delta=1e-5)
+                        self.assertAlmostEqual(motion["odometry"], 0.1 if i else 0, delta=1e-5)
+                        self.assertTrue(all(math.isfinite(float(n)) for n in lines[i + 1].split()[1:]))
+
+    def test_falling_and_fallen_defer_heading_until_recovery(self):
+        # Pitch past vertical, turn while down, then return to standing.
+        degrees = [0] * 60 + list(range(2, 102, 2)) + [100] * 55 + list(range(100, -1, -2)) + [0] * 20
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                diagnostics = {}
+                packets = []
+                for i, angle in enumerate(degrees):
+                    pitch = sign * math.radians(angle)
+                    rate = sign * math.radians(angle - degrees[max(0, i - 1)]) / 0.01
+                    yaw = 0.1 * min(max((i - 125) / 40, 0), 1)
+                    turn = 0.25 if 125 < i <= 165 else 0
+                    packets.append(step(i, ball_status=0 if i % 5 == 0 else -1, pitch=pitch, yaw=yaw,
+                                        gyro=(-turn * math.sin(pitch), rate, turn * math.cos(pitch))))
+                self.run_controller(b"".join(packets), "--vision", "geometry", "--camera-hz", "20",
+                                    "--location", "MField", diagnostics=diagnostics)
+                motion = [diagnostics["Motion", i] for i in range(len(packets))]
+                falling, fallen = 3, 4  # FallDownState::State
+                self.assertTrue({falling, fallen} <= {m["fall"] for m in motion})
+                self.assertTrue(any(m["fall"] == fallen and m["yaw"] - m["odometry"] > 0.05 for m in motion))
+                for previous, current in zip(motion, motion[1:]):
+                    suppressed = current["fall"] in (falling, fallen)
+                    expected = previous["odometry"] if suppressed else current["yaw"]
+                    self.assertAlmostEqual(current["odometry"], expected, delta=1e-5)
+                self.assertAlmostEqual(motion[-1]["odometry"], 0.1, delta=1e-5)
+
+    def test_onnx_thread_override_changes_the_live_pool(self):
+        def threads(budget):
+            env = os.environ.copy()
+            env.pop("BH_ONNX_THREADS", None)
+            if budget is not None:
+                env["BH_ONNX_THREADS"] = budget
+            with subprocess.Popen(
+                COMMAND, cwd=ROOT.parent, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ) as process:
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 90)[0], "READY timed out")
+                    self.assertEqual(process.stdout.readline(), b"READY\n")
+                    count = len(list(Path(f"/proc/{process.pid}/task").iterdir()))
+                    process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 0)
+                    return count
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
+        # Only the extra ONNX workers should change. Do not assume a fixed graph thread count.
+        baseline = threads("1")
+        self.assertEqual(threads(None), baseline)
+        self.assertEqual(threads("3"), baseline + 2)
+
+    def test_repeated_rosters_replace_previous_values(self):
+        self.assertEqual(self.run_controller(
+            b"", "--active-players", "1", "--active-players", "2", error=b"contain --player",
+        ), [])
+        self.assertEqual(self.run_controller(
+            step(0), "--active-players", "1,2", "--active-players", "1",
+            "--opponent-active-players", "2", "--opponent-active-players", "2,3",
+        )[0], b"READY")
 
     def test_bad_options_fail_before_ready(self):
         for option, value, error in (
@@ -80,6 +237,7 @@ class MujocoK1Test(unittest.TestCase):
             ("--camera-hz", "0", b"--camera-hz"),
             ("--camera-hz", "101", b"--camera-hz"),
             ("--camera-hz", "20.5", b"invalid unsigned"),
+            ("--active-players", "", b"cannot be empty"),
             ("--active-players", "2,4", b"contain --player"),
             ("--active-players", "1,1", b"duplicate player"),
             ("--opponent-active-players", "2,", b"trailing comma"),

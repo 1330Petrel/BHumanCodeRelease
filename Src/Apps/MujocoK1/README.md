@@ -25,8 +25,9 @@ python3 -B -m unittest -v scripts.tests.test_mujoco_k1
 
 Use a separate CMake cache directory if this checkout also builds the GUI.
 The tests run the actual Develop binary with synthetic frames in private
-Linux network namespaces. They need Python 3, `unshare -Urn` and `ip`. A
-skipped test means the executable is missing.
+Linux network namespaces. They need Python 3, `unshare -Urn`, `ip` and
+`/proc`. The thread-budget test counts live workers at `READY`. A skipped
+test means the executable is missing.
 
 ## Launch and roster
 
@@ -50,19 +51,34 @@ before starting the players. Separate namespaces isolate players from each
 other.
 
 - `--root` points at the checkout containing `Config`. `--location` selects a
-  directory name under `Config/Locations` and defaults to `LField`.
-- `--ball-profile touchline` selects the [110 mm radius, 410 g ball](../../../Config/Scenarios/MujocoK1Touchline/K1/ballSpecification.cfg) for this simulator process only. The estimator keeps the K1 friction prior. Touchline uses a different, speed-dependent drag model. Omitting this flag keeps the existing location defaults.
+  directory name under `Config/Locations` and defaults to `LField`. The
+  GameController reports the middle competition for `MField`, small for
+  `SField` and large for other locations.
+- `--ball-profile touchline` selects the
+  [110 mm radius, 410 g ball](../../../Config/Scenarios/MujocoK1Touchline/K1/ballSpecification.cfg)
+  for this simulator process only. The estimator keeps the K1 friction prior.
+  Touchline uses a different, speed-dependent drag model. Omit this flag or
+  use `--ball-profile default` to keep the location defaults. Injected
+  observations in `geometry` and `external` modes use the same loaded radius
+  as the native graph.
 - Use distinct team IDs. For the other side, swap team IDs and rosters and
   pass `--side red`. The side sets the jersey color.
 - `--players` is the maximum jersey number for either team (default 5).
   Active lists are comma-separated unique numbers. The own roster must
-  include `--player` and defaults to that player alone. Omitting the opponent
-  list or passing the empty argument `--opponent-active-players ''` gives zero
-  active opponents. Unlisted slots are substitutes. An active number 1 is
-  the goalkeeper.
+  include `--player` and defaults to that player alone when omitted. An
+  explicit empty own roster is invalid. Omitting the opponent list or
+  passing `--opponent-active-players ''` gives zero active opponents.
+  Repeating either roster option replaces its previous list. Unlisted
+  slots are substitutes. An active number 1 is the goalkeeper.
 - `--seed` seeds each graph thread from a common unsigned integer with a
   thread-specific offset. The executable defaults to `BH_ONNX_THREADS=1` per
-  process. An explicit environment setting takes precedence.
+  process. An explicit positive integer environment setting takes precedence.
+- `--diagnostics on` writes per-step `K1 Motion`, `K1 Color` and
+  `K1 Cognition` records to stderr as each thread processes a sample. These
+  expose native frame time (ms), IMU angles and odometry (rad), fall state,
+  preview yaw offset (rad), nominal camera rate (Hz), ball radius (mm) and
+  mass (kg), percept radius (mm), pose (mm, rad) and competition type.
+  Diagnostics default to off. Drain stderr separately when enabled.
 
 ## RGB stream
 
@@ -100,8 +116,24 @@ ranges include both ends. All vector entries must be finite.
 | 61–82 | Joint velocities in rad/s |
 | 83–104 | Joint torques in N·m |
 
-The ground frame uses the soles’ midpoint in XY and the lower sole in Z, with +X forward, +Y left
-and +Z up. A pixel `(u,v)` defines the camera ray
+Send torso angles in ZYX order of composition, `Rz(yaw) Ry(pitch) Rx(roll)`,
+with **roll, pitch, yaw** in the header. Prefer local yaw starting at zero.
+The executable subtracts the first accepted STEP yaw modulo 2π before
+passing data to Motion. This also accepts world headings with a constant
+initial offset. The reference is the first motion sample even when the
+first image arrives later. Startup uses a synthetic zero-yaw sample
+before `READY` and keeps its timestamp earlier than the first STEP.
+
+Use a continuous Euler branch through vertical pitch. At ±π/2 hold the
+previous yaw (zero on the first sample) and encode the remaining rotation
+in roll. When the native quaternion decomposition selects the opposite
+branch or resets yaw at vertical pitch, the simulator aligns the preview
+offset to the supplied heading. Native odometry still defers turns while
+the robot is falling or fallen.
+
+The ground frame uses the soles’ midpoint in XY projected onto the rendered
+pitch plane, with +X forward, +Y left and +Z up. Remove the torso's twist
+about the vertical for the camera transform. A pixel `(u,v)` defines the camera ray
 `(1, (cx-u)/fx, (cy-v)/fy)`. Rotate that vector into the ground frame.
 On image steps use positive focal lengths and append **487,424 raw bytes**
 of packed YUYV (`Y0 U Y1 V` per adjacent pixel pair) in top-to-bottom row
