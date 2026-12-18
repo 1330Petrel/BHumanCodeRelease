@@ -6,4 +6,6 @@ B-Human is a research project. We provide the software as is. We release it as a
 
 Before cloning this repository, you must read our [license terms](License.md) and the [instructions in our documentation](https://docs.b-human.de/coderelease2026/getting-started/initial-setup/).
 
+For the headless MuJoCo K1 controller, see the [Linux build and RGB stream contract](Src/Apps/MujocoK1/README.md).
+
 Previous code releases are tagged with "coderelease&lt;year&gt;", where &lt;year&gt; is the year in which the code was released (starting with 2013).

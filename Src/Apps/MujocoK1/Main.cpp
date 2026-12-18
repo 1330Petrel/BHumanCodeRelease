@@ -38,9 +38,11 @@
 #include "Threads/Motion.h"
 #include "Threads/Perception.h"
 
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -56,6 +58,7 @@ namespace
   {
     std::filesystem::path root;
     Vision vision = Vision::rgb;
+    unsigned cameraHz = 30;
     unsigned team = 31;
     unsigned opponent = 32;
     unsigned player = 1;
@@ -211,7 +214,7 @@ class MujocoK1Provider : public MujocoK1ProviderBase
     const Sample& data = sample();
     camera.width = 544;
     camera.height = 448;
-    camera.frameRate = 30;
+    camera.frameRate = static_cast<int>(options.cameraHz);
     constexpr std::array<float, 4> startupIntrinsics{420.f, 420.f, 272.f, 224.f};
     const auto& [fx, fy, cx, cy] = data.width == 0 ? startupIntrinsics : data.intrinsics;
     camera.opticalCenter = Vector2f(cx, cy);
@@ -597,11 +600,12 @@ namespace
 
   unsigned parseNumber(const std::string& value, unsigned maximum = 255)
   {
-    size_t consumed = 0;
-    const auto number = std::stoul(value, &consumed);
-    if(consumed != value.size() || number > maximum)
+    unsigned number = 0;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, number);
+    if(parsed.ec != std::errc() || parsed.ptr != end || number > maximum)
       throw std::runtime_error("invalid unsigned option value: " + value);
-    return static_cast<unsigned>(number);
+    return number;
   }
 
   void parseArgs(int argc, char** argv)
@@ -620,6 +624,12 @@ namespace
         options.vision = Vision::geometry;
       else if(option == "--vision" && value == "external")
         options.vision = Vision::external;
+      else if(option == "--camera-hz")
+      {
+        options.cameraHz = parseNumber(value);
+        if(!options.cameraHz || options.cameraHz > 1000 / motionStepMs)
+          throw std::runtime_error("--camera-hz must be in the range 1..100");
+      }
       else if(option == "--team")
         options.team = parseNumber(value);
       else if(option == "--opponent-team")
@@ -635,9 +645,16 @@ namespace
       else if(option == "--active-players" || option == "--opponent-active-players")
       {
         auto& players = option == "--active-players" ? options.activePlayers : options.activeOpponents;
+        if(value.ends_with(','))
+          throw std::runtime_error("trailing comma in " + option);
         std::istringstream roster(value);
         for(std::string number; std::getline(roster, number, ',');)
-          players.push_back(parseNumber(number));
+        {
+          const unsigned player = parseNumber(number);
+          if(std::find(players.begin(), players.end(), player) != players.end())
+            throw std::runtime_error("duplicate player in " + option);
+          players.push_back(player);
+        }
       }
       else if(option == "--side" && (value == "blue" || value == "red"))
         options.red = value == "red";
@@ -655,7 +672,9 @@ namespace
        std::any_of(options.activeOpponents.begin(), options.activeOpponents.end(), outsideRoster) ||
        std::find(options.activePlayers.begin(), options.activePlayers.end(), options.player) == options.activePlayers.end())
       throw std::runtime_error("active players must belong to the K1 roster and contain --player");
-    if(!std::filesystem::is_directory(options.root / "Config/Locations" / options.location))
+    if(options.location.empty() || options.location == "." || options.location == ".." ||
+       std::filesystem::path(options.location).has_parent_path() ||
+       !std::filesystem::is_directory(options.root / "Config/Locations" / options.location))
       throw std::runtime_error("unknown B-Human location: " + options.location);
   }
 }
@@ -670,6 +689,9 @@ int main(int argc, char** argv)
   try
   {
     parseArgs(argc, argv);
+    // Each simulated player runs a separate process. Keep the per-player pool small by default.
+    if(setenv("BH_ONNX_THREADS", "1", 0) != 0)
+      throw std::runtime_error("could not configure the ONNX thread pool");
     // Libraries also write to stdout. Reserve the inherited stream for replies.
     std::unique_ptr<std::FILE, decltype(&std::fclose)> wire(fdopen(dup(STDOUT_FILENO), "w"), &std::fclose);
     if(!wire || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
@@ -677,7 +699,7 @@ int main(int argc, char** argv)
     std::filesystem::current_path(options.root);
     FunctionList::execute();
     const Configuration config = loadConfig(options.root);
-    Settings settings("SimulatedK1", 0.01f, Settings::k1, options.team,
+    Settings settings("SimulatedK1", motionStepMs / 1000.f, Settings::k1, options.team,
                       options.red ? Settings::red : Settings::blue,
                       options.red ? Settings::red : Settings::blue,
                       options.player, options.location, "Default", 0);
@@ -699,7 +721,7 @@ int main(int argc, char** argv)
         auto next = std::make_shared<Sample>();
         if(!readSample(std::cin, *next, options.vision))
           break;
-        if(started && (next->step != previousStep + 1 || next->sourceMs != previousSourceMs + 10))
+        if(started && (next->step != previousStep + 1 || next->sourceMs != previousSourceMs + motionStepMs))
           throw std::runtime_error("expected consecutive steps on the 10 ms K1 source clock");
         started = true;
         previousStep = next->step;
