@@ -129,12 +129,18 @@ before `READY` and keeps its timestamp earlier than the first STEP.
 
 Use a continuous Euler branch through vertical pitch. At ±π/2 hold the
 previous yaw (zero on the first sample) and encode the remaining rotation
-in roll. When the native quaternion decomposition selects the opposite
-branch or resets yaw at vertical pitch, the simulator aligns the preview
-offset to the supplied heading. Once the torso returns within 45° of upright,
-use the projected forward axis to resolve the equivalent ZYX representation.
-This also handles a recovery ending on the opposite heading. Native odometry still defers turns while
-the robot is falling or fallen.
+in roll. When the torso returns within 45° of vertical, use the projected
+forward axis to resolve equivalent ZYX representations. This preserves the
+full IMU orientation, including a recovery facing the opposite direction.
+
+For planar odometry, coupled roll and yaw near vertical pitch can look like
+a large turn even when the torso barely rotates. At 45° of torso tilt or
+more, the simulator tracks the twist of each relative rotation around the
+ground Z axis. It applies this heading via the Motion preview offset.
+It resumes the projected forward heading once the tilt is below 45° and
+the preceding Motion frame has reported upright. Briefly crossing the
+angle threshold while picked up does not end tilt tracking. The native
+preview still defers turns while falling or fallen.
 
 The ground frame uses the soles’ midpoint in XY projected onto the rendered
 pitch plane, with +X forward, +Y left and +Z up. Remove the torso's twist

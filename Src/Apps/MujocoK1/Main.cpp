@@ -154,6 +154,12 @@ namespace
     return active ? *active : startup;
   }
 
+  bool uprightForHeading(float roll, float pitch)
+  {
+    // Vertical component of the torso Z axis in the ground frame.
+    return std::cos(roll) * std::cos(pitch) > std::cos(pi_4);
+  }
+
   unsigned timestamp()
   {
     return active ? active->timestamp() : clockOrigin - 1;
@@ -326,6 +332,9 @@ MAKE_MODULE(MujocoK1Provider);
 
 class MujocoK1Motion : public Motion
 {
+  std::optional<Quaternionf> previousOrientation;
+  float heading = 0.f;
+  bool trackingTilt = false;
   unsigned lastTimestamp = 0;
   bool completed = false;
   bool initialized = false;
@@ -347,17 +356,33 @@ class MujocoK1Motion : public Motion
     if(!active)
       return;
 
-    // The native preview subtracts this offset from its quaternion-derived yaw.
-    // That Euler branch can switch by pi across a vertical pitch or drop yaw at
-    // lock. Align it with the simulator's continuous ZYX branch before the
-    // preview runs, leaving its translation and fall-state handling intact.
     const auto& [roll, pitch, yaw] = active->angle;
-    const float nativeYaw = Rotation::Euler::getZAngle(Rotation::Euler::fromAngles(roll, pitch, yaw));
-    const float offset = Angle::normalize(nativeYaw - yaw);
-    // getZAngle returns exactly zero at lock. Away from it the two Euler
-    // solutions differ by pi. Ignore ordinary round-trip error.
+    const Quaternionf orientation = Rotation::Euler::fromAngles(roll, pitch, yaw);
+    // Use the previous completed frame's state. Crossing the tilt threshold
+    // briefly while still picked up is not a recovery.
+    if(!uprightForHeading(roll, pitch))
+      trackingTilt = true;
+    else if(representation<FallDownState>("FallDownState").state == FallDownState::upright)
+      trackingTilt = false;
+
+    if(!trackingTilt || !previousOrientation)
+      heading = yaw;
+    else
+    {
+      // Near vertical pitch, roll and yaw can change together by large
+      // angles with almost no physical rotation, even before fall detection.
+      // Use the twist of the relative rotation about the ground Z axis.
+      Quaternionf turn;
+      Rotation::splitOffZRotation((orientation * previousOrientation->conjugate()).normalized(), turn);
+      heading = Angle::normalize(heading + Rotation::Euler::getZAngle(turn));
+    }
+    previousOrientation = orientation;
+
+    // The preview subtracts this offset from its own Euler decomposition.
+    // Preserve its normal upright path, translation and fall-state handling.
+    const float offset = Angle::normalize(Rotation::Euler::getZAngle(orientation) - heading);
     auto& preview = static_cast<OdometryDataPreview&>(Blackboard::getInstance()["OdometryDataPreview"]);
-    preview.rotationOffsetAtStart = nativeYaw == 0.f || std::abs(offset) > pi_2 ? offset : 0.f;
+    preview.rotationOffsetAtStart = trackingTilt || std::abs(offset) > pi_2 ? offset : 0.f;
   }
 
   void afterModules() override
@@ -811,7 +836,7 @@ int main(int argc, char** argv)
         // (torso Z within 45 degrees of vertical) the horizontal projection of
         // the forward axis is well conditioned again. Canonicalize before
         // anchoring, including when the first packet is already on that branch.
-        if(std::cos(pitch) < 0.f && std::cos(roll) * std::cos(pitch) > std::cos(pi_4))
+        if(std::cos(pitch) < 0.f && uprightForHeading(roll, pitch))
         {
           roll = Angle::normalize(roll + pi);
           pitch = Angle::normalize(pi - pitch);

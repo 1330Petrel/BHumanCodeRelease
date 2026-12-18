@@ -171,6 +171,52 @@ class MujocoK1Test(unittest.TestCase):
                         self.assertAlmostEqual(motion["odometry"], 0.1 if i else 0, delta=1e-5)
                         self.assertTrue(all(math.isfinite(float(n)) for n in lines[i + 1].split()[1:]))
 
+    def test_coupled_roll_and_yaw_near_vertical_do_not_invent_a_turn(self):
+        # At +90 degrees, adding the same angle to roll and yaw represents
+        # the same orientation. Just off vertical the actual turn is tiny.
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                diagnostics = {}
+                packets = []
+                for i in range(21):
+                    twist = .12 * i
+                    packets.append(step(i, roll=sign * twist, pitch=sign * math.radians(89.9), yaw=twist))
+                # A genuine world-Z rotation must still be observed while tipped.
+                packets.append(step(21, roll=sign * 2.4, pitch=sign * math.radians(89.9), yaw=2.6))
+                packets.extend(step(i, yaw=.2) for i in (22, 23))
+                self.run_controller(b"".join(packets), diagnostics=diagnostics)
+                for i in range(21):
+                    sample = diagnostics["Motion", i]
+                    self.assertAlmostEqual(sample["yaw"], .12 * i, delta=1e-5)
+                    self.assertAlmostEqual(sample["odometry"], 0, delta=1e-5)
+                # Frame 22 reports recovery at the end of its module pass.
+                self.assertEqual(diagnostics["Motion", 22]["fall"], 1)  # upright
+                for i in (21, 23):
+                    self.assertAlmostEqual(diagnostics["Motion", i]["odometry"], .2, delta=1e-5)
+
+    def test_tilted_motion_waits_for_upright_confirmation(self):
+        # Ry(90), then world Rx(a), then world Ry(-b). Both increments have
+        # zero vertical twist. The last pose is just inside 45 degrees but
+        # the robot is still picked up and its projected yaw has changed.
+        a, b = math.radians(15), math.radians(50)
+        roll = math.atan2(math.cos(b) * math.sin(a), math.sin(b))
+        pitch = math.asin(math.cos(b) * math.cos(a))
+        yaw = math.atan2(math.sin(a), math.sin(b) * math.cos(a))
+        diagnostics = {}
+        self.run_controller(
+            step(0, pitch=math.pi / 2)
+            + step(1, pitch=math.pi / 2 - a, roll=math.pi / 2, yaw=math.pi / 2)
+            + step(2, roll=roll, pitch=pitch, yaw=yaw)
+            + step(3, roll=roll, pitch=pitch, yaw=yaw)
+            + step(4, yaw=yaw) + step(5, yaw=yaw),
+            diagnostics=diagnostics,
+        )
+        for i in range(4):
+            self.assertEqual(diagnostics["Motion", i]["fall"], 0)  # pickedUp
+            self.assertAlmostEqual(diagnostics["Motion", i]["odometry"], 0, delta=1e-5)
+        self.assertEqual(diagnostics["Motion", 4]["fall"], 1)  # upright
+        self.assertAlmostEqual(diagnostics["Motion", 5]["odometry"], yaw, delta=1e-5)
+
     def test_falling_and_fallen_defer_heading_until_recovery(self):
         # Pitch past vertical, turn while down, then return to standing.
         degrees = [0] * 60 + list(range(2, 102, 2)) + [100] * 55 + list(range(100, -1, -2)) + [0] * 20
