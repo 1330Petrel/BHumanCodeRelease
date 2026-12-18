@@ -48,7 +48,7 @@ class MujocoK1Test(unittest.TestCase):
         stream = b"".join(step(i, camera=i % 5 == 0) for i in range(11))
         lines = self.run_controller(
             stream,
-            "--camera-hz", "20", "--location", "LField", "--side", "blue",
+            "--camera-hz", "20", "--ball-profile", "touchline", "--location", "MField", "--side", "blue",
             "--team", "31", "--opponent-team", "32", "--players", "5", "--player", "2",
             "--active-players", "1,2,3,4,5", "--opponent-active-players", "",
         )
@@ -76,6 +76,7 @@ class MujocoK1Test(unittest.TestCase):
 
     def test_bad_options_fail_before_ready(self):
         for option, value, error in (
+            ("--ball-profile", "unknown", b"--ball-profile"),
             ("--camera-hz", "0", b"--camera-hz"),
             ("--camera-hz", "101", b"--camera-hz"),
             ("--camera-hz", "20.5", b"invalid unsigned"),

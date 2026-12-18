@@ -59,6 +59,7 @@ namespace
     std::filesystem::path root;
     Vision vision = Vision::rgb;
     unsigned cameraHz = 30;
+    bool touchlineBall = false;
     unsigned team = 31;
     unsigned opponent = 32;
     unsigned player = 1;
@@ -630,6 +631,12 @@ namespace
         if(!options.cameraHz || options.cameraHz > 1000 / motionStepMs)
           throw std::runtime_error("--camera-hz must be in the range 1..100");
       }
+      else if(option == "--ball-profile")
+      {
+        if(value != "default" && value != "touchline")
+          throw std::runtime_error("expected --ball-profile default or touchline");
+        options.touchlineBall = value == "touchline";
+      }
       else if(option == "--team")
         options.team = parseNumber(value);
       else if(option == "--opponent-team")
@@ -703,6 +710,15 @@ int main(int argc, char** argv)
                       options.red ? Settings::red : Settings::blue,
                       options.red ? Settings::red : Settings::blue,
                       options.player, options.location, "Default", 0);
+    if(options.touchlineBall)
+    {
+      // Search the simulation profile before location defaults. All native
+      // threads, including Color and Cognition, must use the same ball.
+      const auto profile = options.root / "Config/Scenarios/MujocoK1Touchline/K1";
+      if(!std::filesystem::is_regular_file(profile / "ballSpecification.cfg"))
+        throw std::runtime_error("missing Touchline ball specification");
+      settings.searchPath.insert(settings.searchPath.begin(), profile.string() + "/");
+    }
     File::setSearchPath(settings.searchPath);
     Time::initialize();
     Time::setSimulatedTime(true);

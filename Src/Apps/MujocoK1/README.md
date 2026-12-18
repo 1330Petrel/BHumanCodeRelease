@@ -37,9 +37,9 @@ for a live session.
 ```sh
 unshare -Urn sh -ec 'ip link set lo up; exec "$@"' sh \
   Build/Linux/MujocoK1/Develop/MujocoK1 --root "$PWD" --vision rgb \
-  --camera-hz 20 --team 31 --opponent-team 32 --side blue \
+  --camera-hz 20 --ball-profile touchline --team 31 --opponent-team 32 --side blue \
   --players 5 --player 2 --active-players 1,2,3,4,5 \
-  --opponent-active-players '' --seed 123 --location LField </dev/null
+  --opponent-active-players '' --seed 123 --location MField </dev/null
 ```
 
 For a match, start the simulator and its players **inside the same private
@@ -51,6 +51,7 @@ other.
 
 - `--root` points at the checkout containing `Config`. `--location` selects a
   directory name under `Config/Locations` and defaults to `LField`.
+- `--ball-profile touchline` selects the [110 mm radius, 410 g ball](../../../Config/Scenarios/MujocoK1Touchline/K1/ballSpecification.cfg) for this simulator process only. The estimator keeps the K1 friction prior. Touchline uses a different, speed-dependent drag model. Omitting this flag keeps the existing location defaults.
 - Use distinct team IDs. For the other side, swap team IDs and rosters and
   pass `--side red`. The side sets the jersey color.
 - `--players` is the maximum jersey number for either team (default 5).
@@ -99,7 +100,7 @@ ranges include both ends. All vector entries must be finite.
 | 61–82 | Joint velocities in rad/s |
 | 83–104 | Joint torques in N·m |
 
-The ground frame is centered between the feet with +X forward, +Y left
+The ground frame uses the soles’ midpoint in XY and the lower sole in Z, with +X forward, +Y left
 and +Z up. A pixel `(u,v)` defines the camera ray
 `(1, (cx-u)/fx, (cy-v)/fy)`. Rotate that vector into the ground frame.
 On image steps use positive focal lengths and append **487,424 raw bytes**
