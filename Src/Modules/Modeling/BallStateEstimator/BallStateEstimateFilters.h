@@ -10,8 +10,10 @@
 #pragma once
 
 #include "Debugging/Debugging.h"
+#include "Math/Covariance.h"
 #include "Tools/Modeling/BallPhysics.h"
 #include "Tools/Modeling/BallLocatorTools.h"
+#include <algorithm>
 
 /**
  * Generic base class for estimates.
@@ -196,33 +198,38 @@ public:
   const Vector2f getVelocity() const { return x.bottomRows(2); }
 
   /** Moves hypothesis and updates mean and covariance accordingly */
-  void motionUpdate(const Matrix4f& movingA, const Matrix4f& movingATransposed,
-                    const Vector4f& movingOdometryTranslation, const Vector4f& squaredProcessCov,
-                    const Vector4f& odometryTranslationCov, const Matrix4f& movingOdometryRotationDeviationRotation,
+  void motionUpdate(const Matrix2f& rotation, const Vector2f& translation,
+                    const Vector4f& squaredProcessCov, const Vector4f& odometryTranslationCov,
+                    const Matrix2f& rotationDeviation,
                     const BallSpecification& ballSpecs, float deltaTime)
   {
-    // save old position
-    lastPosition = x.topRows<2>();
+    lastPosition = getPosition();
+    Vector2f position = lastPosition;
+    Vector2f velocity = getVelocity();
+    const float stopTime = BallPhysics::computeTimeUntilBallStops(velocity, ballSpecs);
 
-    // predict
-    x = movingA * x + movingOdometryTranslation;
-    P = movingA * P * movingATransposed;
+    // Linearize constant deceleration. At rest the stopping distance depends on
+    // speed, with derivatives stopTime along the roll and stopTime / 2 across it.
+    Matrix4f transition = Matrix4f::Zero();
+    transition.topLeftCorner<2, 2>() = rotation;
+    if(stopTime > 0.f)
+    {
+      const float t = std::min(deltaTime, stopTime);
+      const Matrix2f transverse = Matrix2f::Identity() - velocity * velocity.transpose() / velocity.squaredNorm();
+      const Matrix2f loss = (t / stopTime) * transverse;
+      transition.topRightCorner<2, 2>() = rotation * (t * (Matrix2f::Identity() - 0.5f * loss));
+      if(deltaTime < stopTime)
+        transition.bottomRightCorner<2, 2>() = rotation * (Matrix2f::Identity() - loss);
+    }
 
-    // add process noise
-    P.diagonal() += squaredProcessCov;
-
-    // add odometry translation noise
-    P.diagonal() += odometryTranslationCov;
-
-    // add noise from odometry rotation (crude approximation)
-    const Vector4f squaredOdometryRotationDeviationTranslation = (movingOdometryRotationDeviationRotation * x - x).cwiseAbs2();
-    P.diagonal() += squaredOdometryRotationDeviationTranslation;
-
-    // add friction
-    Vector2f newPosition = x.topRows<2>();
-    Vector2f newVelocity = x.bottomRows<2>();
-    BallPhysics::applyFrictionToPositionAndVelocity(newPosition, newVelocity, deltaTime, ballSpecs);
-    x << newPosition, newVelocity;
+    // Only the ball stops. Apply the robot's odometry over the entire interval.
+    BallPhysics::propagateBallPositionAndVelocity(position, velocity, deltaTime, ballSpecs);
+    x << rotation * position + translation, rotation * velocity;
+    P = transition * P * transition.transpose();
+    Vector4f deviation;
+    deviation << rotationDeviation * x.head<2>(), rotationDeviation * x.tail<2>();
+    P.diagonal() += squaredProcessCov + odometryTranslationCov + (deviation - x).cwiseAbs2();
+    Covariance::fixCovariance(P);
   }
 
   /** Kalman filter measurement update step

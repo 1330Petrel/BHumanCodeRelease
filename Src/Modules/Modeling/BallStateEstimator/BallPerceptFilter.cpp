@@ -18,6 +18,7 @@
  */
 
 #include "BallPerceptFilter.h"
+#include "BallPerceptOdometry.h"
 #include "Debugging/Annotation.h"
 #include "Debugging/Plot.h"
 #include "Tools/Modeling/BallLocatorTools.h"
@@ -62,10 +63,11 @@ void BallPerceptFilter::update(FilteredBallPercepts& filteredBallPercepts)
 
   // Odometry update for buffered ball percepts:
   const Pose2f odometryOffset = theOdometer.odometryOffset.inverse();
-  for(size_t i = 0; i < bufferedSeenBalls.size(); i++)
-    bufferedSeenBalls[i].positionOnField = odometryOffset * bufferedSeenBalls[i].positionOnField;
-  for(size_t i = 0; i < bufferedBalls.size(); i++)
-    bufferedBalls[i].positionOnField = odometryOffset * bufferedBalls[i].positionOnField;
+  const Matrix2f rotation = Eigen::Rotation2Df(odometryOffset.rotation).toRotationMatrix();
+  for(FilteredBallPercept& percept : bufferedSeenBalls)
+    transformBallPercept(percept, rotation, odometryOffset.translation);
+  for(FilteredBallPercept& percept : bufferedBalls)
+    transformBallPercept(percept, rotation, odometryOffset.translation);
 
   // Update other internal stuff
   if(theMotionInfo.isKicking()) //&& theBallContactWithRobot.timeOfLastContact > timeWhenLastKickWasExecuted)

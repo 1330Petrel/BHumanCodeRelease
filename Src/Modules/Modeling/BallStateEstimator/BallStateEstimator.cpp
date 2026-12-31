@@ -19,6 +19,7 @@
  */
 
 #include "BallStateEstimator.h"
+#include "BallPerceptOdometry.h"
 #include "Debugging/Plot.h"
 #include "Math/Random.h"
 #include "Platform/SystemCall.h"
@@ -186,40 +187,14 @@ void BallStateEstimator::motionUpdate(BallModel& ballModel)
                        fixedOdometryRotation, fixedOdometryTranslation, fixedOdometryRotationTransposed,
                        fixedOdometryRotationDeviationRotation);
   }
-  // perform prediction step for all moving states
-  if(rollingBalls.size() > 0)
-  {
-    // prepare matrices and vectors for moving filters
-    Matrix4f movingOdometryRotation;
-    movingOdometryRotation << odometryCos, odometrySin, 0, 0,
-                             -odometrySin, odometryCos, 0, 0,
-                              0, 0, odometryCos, odometrySin,
-                              0, 0, -odometrySin, odometryCos; // second part of "a"
-    Matrix4f movingOdometryRotationDeviationRotation;
-    movingOdometryRotationDeviationRotation << odometryDeviationCos, odometryDeviationSin, 0, 0,
-                                              -odometryDeviationSin, odometryDeviationCos, 0, 0,
-                                               0, 0, odometryDeviationCos, odometryDeviationSin,
-                                               0, 0, -odometryDeviationSin, odometryDeviationCos;
-    const Vector4f movingOdometryTranslation = movingOdometryRotation * Vector4f(-odometryOffset.translation.x(), -odometryOffset.translation.y(), 0, 0); // u
-    Matrix4f movingMotionMatrix = Matrix4f::Identity();
-    movingMotionMatrix(0, 2) = deltaTime;
-    movingMotionMatrix(1, 3) = deltaTime;// first part of "a"
-    const Matrix4f movingA = movingOdometryRotation * movingMotionMatrix;
-    const Matrix4f movingATransposed = movingA.transpose();
-    for(auto& state : rollingBalls)
-    {
-      state.motionUpdate(movingA, movingATransposed, movingOdometryTranslation,
-                         squaredProcessCov, odometryTranslationCov, movingOdometryRotationDeviationRotation,
-                         theBallSpecification, deltaTime);
-    }
-  }
+  for(auto& state : rollingBalls)
+    state.motionUpdate(fixedOdometryRotation, fixedOdometryTranslation, squaredProcessCov,
+                       odometryTranslationCov, fixedOdometryRotationDeviationRotation, theBallSpecification, deltaTime);
 
   // odometry update for the buffered ball percept (if it is new enough)
   if(theFrameInfo.getTimeSince(lastBallPercept.timeWhenSeen) < lastBallPerceptTimeout)
   {
-    lastBallPercept.positionOnField = fixedOdometryRotation * lastBallPercept.positionOnField + fixedOdometryTranslation;
-    lastBallPercept.covOnField = fixedOdometryRotation * lastBallPercept.covOnField * fixedOdometryRotation.transpose();
-    Covariance::fixCovariance(lastBallPercept.covOnField);
+    transformBallPercept(lastBallPercept, fixedOdometryRotation, fixedOdometryTranslation);
     const Vector2f squaredOdometryRotationDeviationTranslation = (fixedOdometryRotationDeviationRotation * lastBallPercept.positionOnField - lastBallPercept.positionOnField).cwiseAbs2();
     lastBallPercept.covOnField.diagonal() += odometryTranslationCov.head<2>() + squaredOdometryRotationDeviationTranslation;
   }
