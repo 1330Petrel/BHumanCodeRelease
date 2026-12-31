@@ -6,23 +6,19 @@
 #include "RobotBallPerceptor.h"
 #include "Debugging/DebugDrawings.h"
 #include "Framework/Settings.h"
+#include "Math/Geometry.h"
 #include "Platform/File.h"
 #include "Platform/SystemCall.h"
 #include "Tools/Math/Projection.h"
 #include "Tools/Math/Transformation.h"
 #include <algorithm>
 #include <cstdint>
-#include <limits>
-#include <vector>
 #include <memory>
 #include <string>
-#include <array>
 #include <cmath>
 #include <cstdlib>
 
 MAKE_MODULE(RobotBallPerceptor);
-
-Image<PixelTypes::GrayscaledPixel> greyScaledBoundingBox(1000, 1000);
 
 RobotBallPerceptor::RobotBallPerceptor() :
   layout{theCameraInfo.width, theCameraInfo.height}
@@ -56,7 +52,6 @@ RobotBallPerceptor::RobotBallPerceptor() :
 
 void RobotBallPerceptor::update(BallPercept& theBallPercept)
 {
-  SEND_DEBUG_IMAGE("module:RobotBallPerceptor:subimage", greyScaledBoundingBox);
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:ballEstimations", "drawingOnImage");
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:field", "drawingOnImage");
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:box", "drawingOnImage");
@@ -72,7 +67,6 @@ void RobotBallPerceptor::update(BallPercept& theBallPercept)
 
 void RobotBallPerceptor::update(RobotPercept& theRobotPercept)
 {
-  SEND_DEBUG_IMAGE("module:RobotBallPerceptor:subimage", greyScaledBoundingBox);
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:ballEstimations", "drawingOnImage");
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:field", "drawingOnImage");
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:box", "drawingOnImage");
@@ -86,123 +80,6 @@ void RobotBallPerceptor::update(RobotPercept& theRobotPercept)
   }
 }
 
-void RobotBallPerceptor::extractPredictions(const float confidenceThresh, const float IOUthresh)
-{
-  // Network data
-  auto output = compiled.output(0);
-  float* outputData = output.data();
-
-  auto input = compiled.input(0);
-  const uint64_t nwImgHeight = input.dims(1);
-  const uint64_t nwImgWidth  = input.dims(2);
-
-  // Relevant network dimensions
-  const uint32_t boxCount = static_cast<uint32_t>(output.dims(0));
-  const uint8_t boxDataLen = static_cast<uint8_t>(output.dims(1));
-  const uint8_t classCount = boxDataLen - 5;
-
-  // How many possible sizes are there
-  constexpr uint32_t sizeCount = 3;
-
-  // All the sizes
-  const std::array<uint32_t, sizeCount> sizes = {8, 16, 32};
-
-  // Determine number of pairs
-  uint32_t pairCount = boxCount;
-
-  // All pairs
-  std::vector<std::pair<uint32_t, uint32_t>> allPairs;
-  allPairs.reserve(pairCount);
-
-  // All sizes
-  std::vector<uint32_t> sizeMap;
-  sizeMap.reserve(pairCount);
-
-  // Valid predictions that lie in the image go here
-  std::vector<Prediction> validPredicts;
-  validPredicts.reserve(pairCount);
-
-  // Fill the pairs and sizeMap
-  for(uint32_t i = 0; i < sizeCount; ++i)
-  {
-    const uint64_t hSize = nwImgHeight / sizes[i];
-    const uint64_t wSize = nwImgWidth / sizes[i];
-    for(uint32_t j = 0; j < hSize; ++j)
-    {
-      for(uint32_t k = 0; k < wSize; ++k)
-      {
-        allPairs.push_back(std::make_pair(k, j));
-        sizeMap.push_back(sizes[i]);
-      }
-    }
-  }
-
-  // transform the output
-  for(uint32_t i = 0; i < pairCount; ++i)
-  {
-    float* outputRow = outputData + (i * 7);
-    outputRow[0] = ((outputRow[0] + allPairs[i].first) * sizeMap[i]); // X
-    outputRow[1] = ((outputRow[1] + allPairs[i].second) * sizeMap[i]); // Y
-    outputRow[2] = (std::exp(outputRow[2]) * sizeMap[i]); // height
-    outputRow[3] = (std::exp(outputRow[3]) * sizeMap[i]); // width
-
-    // The class probabilities start at index 5
-    const uint8_t classOffset = 5;
-
-    float prob = std::numeric_limits<float>::min();
-    ObjectType object;
-    Prediction currentPredicion(Vector2f(outputRow[0], outputRow[1]),
-                                outputRow[3], outputRow[2],
-                                ObjectType::ball, 0);
-
-    for(uint8_t j = 0; j < classCount; ++j)
-    {
-      const float thisProb = outputRow[4] * outputRow[classOffset + j];
-      if(thisProb > confidenceThresh && thisProb > prob)
-      {
-        prob = thisProb;
-        object = static_cast<ObjectType>(j);
-      }
-    }
-    if(prob > std::numeric_limits<float>::min())
-    {
-      currentPredicion.probability = prob;
-      currentPredicion.type = object;
-      validPredicts.push_back(currentPredicion);
-    }
-  }
-
-  // Sort for nms
-  std::sort(validPredicts.begin(), validPredicts.end(),
-            [](const Prediction& lhs, const Prediction& rhs)
-  {
-    return lhs.probability > rhs.probability;
-  });
-
-  std::vector<bool> erased(validPredicts.size(), false);
-  for(uint32_t i = 0; i < validPredicts.size(); ++i)
-  {
-    if(erased[i])
-      continue;
-    for(uint32_t j = i + 1; j < validPredicts.size(); ++j)
-    {
-      if(validPredicts[i].type == validPredicts[j].type
-         && validPredicts[i].IOU(validPredicts[j]) > IOUthresh)
-      {
-        erased[j] = true;
-      }
-    }
-  }
-
-  for(uint32_t i = 0; i < validPredicts.size(); ++i)
-  {
-    if(!erased[i])
-    {
-      usefulPredicts.push_back(validPredicts[i]);
-    }
-  }
-}
-
 void RobotBallPerceptor::filterPredictions()
 {
   Vector2f relativePoint;
@@ -211,7 +88,6 @@ void RobotBallPerceptor::filterPredictions()
   {
     if(prediction->type == ObjectType::robot)
     {
-      // Clamp bounding box to image borders
       int left   = static_cast<int>(prediction->topLeft.x());
       int right  = static_cast<int>(prediction->bottomRight.x());
       int top    = static_cast<int>(prediction->topLeft.y());
@@ -226,7 +102,7 @@ void RobotBallPerceptor::filterPredictions()
       // If robot is not big enough in comparison to a ball at the same position, skip it
       if(!Transformation::imageToRobotHorizontalPlane(Vector2f((left + right) * 0.5, bottom), 0.f, theCameraMatrix, theCameraInfo, relativePoint)
          || !Projection::calculateBallInImage(relativePoint, theCameraMatrix, theCameraInfo, theBallSpecification.radius, ball)
-         || (right - left) * (bottom - top) < sqr(ball.radius) * 4.f * minObstacleToBallRatio)
+         || static_cast<float>(right - left) * (bottom - top) < sqr(ball.radius) * 4.f * minObstacleToBallRatio)
       {
         prediction = usefulPredicts.erase(prediction);
         continue;
@@ -259,12 +135,13 @@ bool RobotBallPerceptor::processFrameOnce()
     return false;
   if(!layout.matches(theCameraInfo.width, theCameraInfo.height, theCameraImage.width, theCameraImage.height))
     return PerceptorDiagnostics::fail("camera dimensions changed or inconsistent YUYV image");
+  if(numOfBodyContourSamples < 2 || numOfBodyContourSamples > layout.width)
+    return PerceptorDiagnostics::fail("invalid body contour sample count");
   if(lastProcessedTimestamp == theCameraImage.timestamp)
     return true;
 
   if(diagnostics)
     diagnostics->begin();
-  usefulPredicts.clear();
   STOPWATCH("module:RobotBallPerceptor:preProcess")
     if(!layout.pack(theCameraImage, compiled.input(0)))
       return PerceptorDiagnostics::fail("incompatible camera input buffer");
@@ -272,7 +149,9 @@ bool RobotBallPerceptor::processFrameOnce()
   if(diagnostics)
     diagnostics->capture(compiled.input(0), compiled.output(0));
 
-  STOPWATCH("module:RobotBallPerceptor:extractPredictions") extractPredictions(boxConfidenceThreshold, iouThreshold);
+  STOPWATCH("module:RobotBallPerceptor:extractPredictions")
+    if(!PerceptorOutput::decode(layout, compiled.output(0), boxConfidenceThreshold, iouThreshold, usefulPredicts))
+      return PerceptorDiagnostics::fail("invalid detector output");
   if(diagnostics && !diagnostics->write(theCameraImage.timestamp, usefulPredicts))
     return false;
 
@@ -282,7 +161,7 @@ bool RobotBallPerceptor::processFrameOnce()
     {
       DRAW_TEXT("module:RobotBallPerceptor:box", pred.topLeft.x(), pred.topLeft.y(),
                 7, ColorRGBA(100, 255, 100, 255),
-                TypeRegistry::getEnumName(pred.type) << ": " << pred.probability);
+                (pred.type == ObjectType::ball ? "ball" : "robot") << ": " << pred.probability);
 
       RECTANGLE("module:RobotBallPerceptor:box",
                 pred.topLeft.x(), pred.topLeft.y(),
@@ -316,7 +195,6 @@ void RobotBallPerceptor::writeBallPercept(BallPercept& theBallPercept)
   for(const Prediction& prediction : usefulPredicts)
   {
     if(prediction.type == ObjectType::ball
-       && std::isfinite(prediction.center.x()) && std::isfinite(prediction.bottomRight.y())
        && (!theFieldBoundary.isValid || theFieldBoundary.getBoundaryY(static_cast<int>(prediction.center.x())) <= prediction.bottomRight.y()))
     {
       bestBall = &prediction;
@@ -334,141 +212,10 @@ void RobotBallPerceptor::writeBallPercept(BallPercept& theBallPercept)
   // Bounding box center
   Vector2f center = bestBall->center;
 
-  // Distance to optical center
-  float ballDistToOpticalCenter = (theCameraInfo.opticalCenter - center).norm();
-  static_cast<void>(ballDistToOpticalCenter);
-
-  if(!std::isfinite(center.x()) || !std::isfinite(center.y()))
-    return;
-
   if(center.x() < 0.f || center.y() < 0.f || center.x() >= cameraWidth || center.y() >= cameraHeight)
     return;
 
-#define ESTIMATED_BALL 0
-#if ESTIMATED_BALL == 1
-  if(ballDistToOpticalCenter > distanceForBallCenterEstimation || true)
-  {
-    // Line from bounding box to optical center
-    Geometry::Line ballToCenter(bestBall->center, theCameraInfo.opticalCenter - bestBall->center);
-
-    // Used to determine the shape of the ball in the image
-    struct Ellipse
-    {
-      Vector2f center;
-      float minLen;
-      float maxLen;
-      Angle angle;
-    };
-
-    // Constructing ellipse
-    const Angle ellipseRotation(ballToCenter.direction.angle());
-    static Ellipse ballEllipse;
-    const float doubleRotEllipse = std::cos(ellipseRotation * 2);
-    if(doubleRotEllipse <= 0.1 && doubleRotEllipse >= -0.1)
-    {
-      ballEllipse.angle = ellipseRotation;
-      ballEllipse.center = bestBall->center;
-    }
-    else
-    {
-      const float cosineRot = static_cast<float>(std::cos(ellipseRotation));
-      const float sineRot = static_cast<float>(std::sin(ellipseRotation));
-      const float cosSq = sqr(cosineRot);
-      const float sinSq = sqr(sineRot);
-      const float ellipseMaxY = static_cast<float>(bestBall->height / 2);
-      const float ellipseMaxX = static_cast<float>(bestBall->width / 2);
-      const float ellipseMaxYSq = sqr(ellipseMaxX);
-      const float ellipseMaxXSq = sqr(ellipseMaxY);
-      const float aSqEllipse =
-        static_cast<float>((ellipseMaxXSq / sinSq - ellipseMaxYSq / cosSq) / ((cosSq / sinSq) - (sinSq / cosSq)));
-      const float bSqEllipse = static_cast<float>(-sinSq * aSqEllipse / cosSq + (ellipseMaxYSq / cosSq));
-      const float aEllipse = std::sqrt(aSqEllipse);
-      const float bEllipse = std::sqrt(bSqEllipse);
-      const float majAxis = aEllipse > bEllipse ? aEllipse : bEllipse;
-      const float minAxis = aEllipse < bEllipse ? aEllipse : bEllipse;
-      ballEllipse = {.center = bestBall->center, .minLen = minAxis, .maxLen = majAxis, .angle = ellipseRotation};
-    }
-
-    // Unit vector from ellipse center to optical center
-    const Vector2f ballToCenterUnit = ballToCenter.direction.normalized();
-    // The extrema of the ellipse
-    Vector2f closerExtrema = ballEllipse.center + (ballToCenterUnit * ballEllipse.maxLen);
-    Vector2f furtherExtrema = ballEllipse.center - (ballToCenterUnit * ballEllipse.maxLen);
-
-    // Vectors from the extrema to the optical center in 2d
-    const Vector2f closerExtremaToOpticalCenter2d = theCameraInfo.opticalCenter - closerExtrema;
-    const Vector2f furtherExtremaToOpticalCenter2d = theCameraInfo.opticalCenter - furtherExtrema;
-
-    // Vector from the image sensor to the optical center
-    const Vector3f opticalCenterAxis(0, 0, theCameraInfo.focalLength);
-
-    // Vectors from the extrema to the optical center in 3d
-    const Vector3f closerExtremaToOpticalCenter3d(closerExtremaToOpticalCenter2d.x(), closerExtremaToOpticalCenter2d.y(), theCameraInfo.focalLength);
-    const Vector3f furtherExtremaToOpticalCenter3d(
-      furtherExtremaToOpticalCenter2d.x(),
-      furtherExtremaToOpticalCenter2d.y(), theCameraInfo.focalLength);
-
-    if(!improveBallExtrema(closerExtrema, furtherExtrema, ballToCenter, *bestBall))
-    {
-      // TODO: do something
-    }
-
-    // Opening angle of the cone
-    const Angle coneAngle = closerExtremaToOpticalCenter3d.angleTo(furtherExtremaToOpticalCenter3d);
-    const Angle coneAngleHalfed = coneAngle / 2.f;
-
-    // Angle from the vector of the closer extremum to the axis of the optical center
-    const Angle closerExtremaOpticalCenterAngle = closerExtremaToOpticalCenter3d.angleTo(opticalCenterAxis);
-
-    // Distance of the Ball center from the optical center
-    const float distToOpticalCenter = std::tan(closerExtremaOpticalCenterAngle + coneAngleHalfed) * theCameraInfo.focalLength;
-
-    // Estimated ball center
-    const Vector2f estimatedBallCenter = theCameraInfo.opticalCenter - (ballToCenterUnit * distToOpticalCenter);
-
-    // Estimated distance from ball to pinhole of the camera (which totally exists)
-    const float ballDistToPinhole = theBallSpecification.radius / std::tan(coneAngleHalfed);
-
-    // Vector from pinhole of the camera to ball center
-    const Vector3f pinholeToBallCenter = Vector3f(estimatedBallCenter.x() - theCameraInfo.opticalCenter.x(),
-                                                  estimatedBallCenter.y() - theCameraInfo.opticalCenter.y(),
-                                                  theCameraInfo.focalLength).normalized() * ballDistToPinhole;
-
-    DRAW_TEXT("module:RobotBallPerceptor:ballEstimations", bestBall->topLeft.x(),
-              bestBall->bottomRight.y() + 10, 10, ColorRGBA(100, 255, 100, 255),
-              "Ball distance: " << ballDistToPinhole << "mm");
-
-    CROSS("module:RobotBallPerceptor:ballEstimations", closerExtrema.x(), closerExtrema.y(), 3, 1, Drawings::PenStyle::solidPen,
-          ColorRGBA(100, 255, 0, 150));
-    CROSS("module:RobotBallPerceptor:ballEstimations", furtherExtrema.x(), furtherExtrema.y(), 3, 1, Drawings::PenStyle::solidPen,
-          ColorRGBA(100, 255, 0, 150));
-
-    CROSS("module:RobotBallPerceptor:ballEstimations", center.x(), center.y(), 3, 1, Drawings::PenStyle::solidPen,
-          ColorRGBA::violet);
-    CROSS("module:RobotBallPerceptor:ballEstimations", estimatedBallCenter.x(), estimatedBallCenter.y(), 3, 1, Drawings::PenStyle::solidPen,
-          ColorRGBA::orange);
-    center = estimatedBallCenter;
-
-    /*
-    DRAW_TEXT("module:RobotBallPerceptor:ballEstimations", bestBall->topLeft.x(),
-              bestBall->bottomRight.y(), 10, ColorRGBA(100, 255, 100, 255),
-              "coneAngle: " << coneAngle.toDegrees());
-
-    DRAW_TEXT("module:RobotBallPerceptor:ballEstimations", bestBall->topLeft.x(),
-              bestBall->bottomRight.y() + 20, 10, ColorRGBA(100, 255, 100, 255),
-              "coneAngleHalfed: " << coneAngleHalfed.toDegrees());
-               */
-  }
-#endif
-
-  // Estimate radius from bounding box
-  const float width = bestBall->width;
-  const float height = bestBall->height;
-
-  if(!(width > 0.f) || !(height > 0.f) || !std::isfinite(width) || !std::isfinite(height))
-    return;
-
-  float radiusPx = 0.5f * std::max(width, height);
+  const float radiusPx = 0.5f * std::max(bestBall->width, bestBall->height);
 
   Vector2f relativePoint;
   Geometry::Circle ball;
@@ -499,7 +246,7 @@ void RobotBallPerceptor::writeBallPercept(BallPercept& theBallPercept)
   }
 
   const float allowedOffs = ball.radius * ballPixelRadiusFactor + ballPixelRadiusBaseOffset;
-  if(radiusPx > ball.radius + allowedOffs || radiusPx < ball.radius - allowedOffs || !(radiusPx > 0.f) || !std::isfinite(radiusPx))
+  if(radiusPx > ball.radius + allowedOffs || radiusPx < ball.radius - allowedOffs)
   {
     RECTANGLE("module:RobotBallPerceptor:box",
               bestBall->topLeft.x(), bestBall->topLeft.y(),
@@ -527,8 +274,7 @@ void RobotBallPerceptor::writeBallPercept(BallPercept& theBallPercept)
   {
     // Projection failed
     theBallPercept.status = BallPercept::notSeen;
-    theBallPercept.positionOnField = Vector2f::Zero();
-    theBallPercept.covarianceOnField = Matrix2f::Zero();
+    return;
   }
   DRAW_TEXT("module:RobotBallPerceptor:ballEstimations", bestBall->topLeft.x(),
             bestBall->bottomRight.y() + 20, 10, ColorRGBA(100, 255, 100, 255),
@@ -643,97 +389,4 @@ void RobotBallPerceptor::writeRobotPercept(RobotPercept& theRobotPercept)
     robot.bottomRightInImage = Vector2i(static_cast<int>(rightX), static_cast<int>(bottomY));
     theRobotPercept.robots.emplace_back(robot);
   }
-}
-
-template <typename Pixel>
-static inline bool subImage(const Image<Pixel>& cameraImage, const Vector2f& topLeft,
-                            const Vector2f& bottomRight, Image<Pixel>& subImage,
-                            const uint32_t padding = 0)
-{
-  if(topLeft.x() >= bottomRight.x() || topLeft.y() >= bottomRight.y() ||
-     topLeft.y() < 0 || topLeft.x() < 0 ||
-     bottomRight.x() >= cameraImage.width || bottomRight.y() >= cameraImage.height)
-  {
-    return false;
-  }
-  // Height and width
-  const uint32_t height = static_cast<uint32_t>(bottomRight.y() - topLeft.y());
-  const uint32_t width = static_cast<uint32_t>(bottomRight.x() - topLeft.x());
-
-  subImage.setResolution(width, height, padding);
-  greyScaledBoundingBox.setResolution(width, height);
-  for(uint32_t y = 0 + padding; y < height - padding; ++y)
-  {
-    for(uint32_t x = 0 + padding; x < width - padding; ++x)
-    {
-      PixelTypes::GrayscaledPixel pixel = cameraImage[static_cast<uint32_t>(topLeft.y()) + y][static_cast<uint32_t>(topLeft.x()) + x];
-      subImage[y][x] = pixel;
-      greyScaledBoundingBox[y][x] = subImage[y][x];
-    }
-  }
-  return true;
-}
-
-bool RobotBallPerceptor::pointIsInBoundingBox(const Vector2f& point, const Vector2f& topLeft, const Vector2f& botRight) const
-{
-  return (point.x() >= topLeft.x() && point.y() >= topLeft.y()) || (point.x() < botRight.x() && point.y() < botRight.y());
-}
-
-bool RobotBallPerceptor::improveBallExtrema(Vector2f& closerToMiddle, Vector2f& furtherFromMiddle,
-                                            const Geometry::Line& ballCenterToOpticalCenter, const Prediction& ballPrediction)
-{
-  // We have to make sure the dimensions of the smaller image will be correct
-  Vector2f subImgBottomRight = ballPrediction.bottomRight;
-  Vector2f subImgTopLeft = ballPrediction.topLeft;
-
-  const uint32_t remainder16 = static_cast<uint32_t>(subImgBottomRight.x() - subImgTopLeft.x()) % 16;
-  const uint32_t height = static_cast<uint32_t>(subImgBottomRight.y() - subImgTopLeft.y());
-
-  // Width has to be divisible by 16
-  if(remainder16 != 0)
-  {
-    subImgBottomRight.x() += 16 - remainder16;
-  }
-
-  // Height has to be greater or equal to 3
-  if(height < 3)
-  {
-    subImgBottomRight.y() += 3 - height;
-  }
-
-  // Extract smaller sub image
-  Image<PixelTypes::GrayscaledPixel> predictionSubImage;
-  if(!subImage(theECImage.grayscaled, subImgTopLeft, subImgBottomRight, predictionSubImage, 0))
-  {
-    return false;
-  }
-
-  // Move extrema inside bounding box
-  for(uint32_t i = 0; i < 50 && !pointIsInBoundingBox(closerToMiddle, ballPrediction.topLeft, ballPrediction.bottomRight); ++i)
-  {
-    closerToMiddle -= ballCenterToOpticalCenter.direction.normalized();
-  }
-  for(uint32_t i = 0; i < 50 && !pointIsInBoundingBox(furtherFromMiddle, ballPrediction.topLeft, ballPrediction.bottomRight); ++i)
-  {
-    furtherFromMiddle -= ballCenterToOpticalCenter.direction.normalized();
-  }
-
-  const Vector2f closerToMiddleInBox = closerToMiddle - subImgTopLeft;
-  const Vector2f furtherFromMiddleInBox = furtherFromMiddle - subImgTopLeft;
-
-  if(closerToMiddleInBox.y() < greyScaledBoundingBox.height && closerToMiddleInBox.x() < greyScaledBoundingBox.width &&
-     furtherFromMiddleInBox.y() < greyScaledBoundingBox.height && furtherFromMiddleInBox.x() < greyScaledBoundingBox.width &&
-     closerToMiddleInBox.y() >= 0 && closerToMiddleInBox.x() >= 0 && furtherFromMiddleInBox.y() >= 0 && furtherFromMiddleInBox.x() >= 0)
-  {
-    greyScaledBoundingBox[static_cast<uint32_t>(closerToMiddleInBox.y())]
-    [static_cast<uint32_t>(closerToMiddleInBox.x())] = 0;
-    greyScaledBoundingBox[static_cast<uint32_t>(furtherFromMiddleInBox.y())]
-    [static_cast<uint32_t>(furtherFromMiddleInBox.x())] = 0;
-  }
-
-  static_cast<void>(closerToMiddle);
-  static_cast<void>(furtherFromMiddle);
-  static_cast<void>(ballCenterToOpticalCenter);
-  static_cast<void>(ballPrediction);
-  return true;
 }

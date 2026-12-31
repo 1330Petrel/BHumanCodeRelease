@@ -47,7 +47,7 @@ public:
 
   void begin() { start = Clock::now(); }
 
-  // The decoder transforms the raw output in place. Preserve both hashes first.
+  // Fingerprint the native buffers before decoding and suppression.
   void capture(std::span<const float> input, std::span<const float> output)
   {
     inputHash = hash(input);

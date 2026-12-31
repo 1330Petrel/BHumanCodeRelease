@@ -1,4 +1,6 @@
 #include "ReplayManifest.h"
+#include "Tools/Math/CameraRotation.h"
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <sstream>
@@ -28,11 +30,13 @@ namespace
     return result;
   }
 
-  float number(std::istringstream& input)
+  template<typename T = float> T number(std::istringstream& input)
   {
-    float value;
+    T value;
     if(!(input >> value) || !std::isfinite(value))
       throw std::runtime_error("expected finite calibration or odometry");
+    if(!input.eof() && !std::isspace(input.peek()))
+      throw std::runtime_error("missing manifest field separator");
     return value;
   }
 }
@@ -42,16 +46,6 @@ ReplayManifest::ReplayManifest(const Path& manifest, const std::vector<Path>& de
   live(live), modeling(modeling), simulated(simulated), path(manifest), outputs(destinations)
 {
   protect(path);
-  for(size_t i = 0; i < outputs.size(); ++i)
-  {
-    const Path& file = outputs[i];
-    if(file.empty() || (fs::exists(file) ? !fs::is_regular_file(file) || (live && fs::file_size(file) != 0)
-                                        : fs::is_symlink(file)))
-      throw std::runtime_error("invalid output or nonempty live output: " + file.string());
-    for(size_t j = 0; j < i; ++j)
-      if(sameFile(file, outputs[j]))
-        throw std::runtime_error("replay outputs alias: " + file.string());
-  }
 }
 
 void ReplayManifest::protect(const Path& input) const
@@ -63,15 +57,21 @@ void ReplayManifest::protect(const Path& input) const
 
 void ReplayManifest::initializeOutputs() const
 {
+  // A live producer can create the manifest while we wait for its first row.
+  protect(path);
   // Opening in append mode first also catches case aliases of new files on
   // case-insensitive volumes. Do not replace the live reader's open inode.
   for(size_t i = 0; i < outputs.size(); ++i)
   {
-    if(!std::ofstream(outputs[i], std::ios::app))
-      throw std::runtime_error("cannot open output: " + outputs[i].string());
+    const Path& file = outputs[i];
+    if(file.empty() || (fs::exists(file) ? !fs::is_regular_file(file) || (live && fs::file_size(file) != 0)
+                                        : fs::is_symlink(file)))
+      throw std::runtime_error("invalid output or nonempty live output: " + file.string());
+    if(!std::ofstream(file, std::ios::app))
+      throw std::runtime_error("cannot open output: " + file.string());
     for(size_t j = 0; j < i; ++j)
-      if(fs::equivalent(outputs[i], outputs[j]))
-        throw std::runtime_error("replay outputs alias: " + outputs[i].string());
+      if(fs::equivalent(file, outputs[j]))
+        throw std::runtime_error("replay outputs alias: " + file.string());
   }
   if(!live)
     for(const auto& file : outputs)
@@ -86,8 +86,9 @@ void ReplayManifest::append(const std::string& row)
   frame.timestamp = decimal<unsigned>(fields);
   if(frame.timestamp <= lastTimestamp)
     throw std::runtime_error("timestamps must be positive and strictly increasing");
-  if(!(fields >> frame.widthPairs >> frame.height) ||
-     !((frame.widthPairs == 272 && frame.height == 448) || (frame.widthPairs == 320 && frame.height == 480)))
+  frame.widthPairs = number<int>(fields);
+  frame.height = number<int>(fields);
+  if(!((frame.widthPairs == 272 && frame.height == 448) || (frame.widthPairs == 320 && frame.height == 480)))
     throw std::runtime_error("expected 544x448 or 640x480 YUYV");
   if(widthPairs && (frame.widthPairs != widthPairs || frame.height != height))
     throw std::runtime_error("camera resolution changed during replay");
@@ -98,6 +99,8 @@ void ReplayManifest::append(const std::string& row)
   frame.cy = number(fields);
   for(float& value : frame.rotation)
     value = number(fields);
+  if(!CameraRotation::isValid(frame.rotation))
+    throw std::runtime_error("expected a proper camera rotation");
   for(float& value : frame.translation)
     value = number(fields);
   frame.ballRadius = number(fields);

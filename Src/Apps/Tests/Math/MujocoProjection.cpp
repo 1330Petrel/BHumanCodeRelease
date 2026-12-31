@@ -41,24 +41,37 @@ GTEST_TEST(MujocoProjection, clipsSegmentsInsteadOfRejectingOffscreenEndpoints)
   EXPECT_EQ(body.getBottom(543, info.height), 199);
 }
 
-GTEST_TEST(MujocoProjection, horizontalClipDoesNotMoveAnAlreadyClearEndpoint)
+GTEST_TEST(MujocoProjection, horizontalScansStayBetweenBodyEdges)
 {
   BodyContour body;
-  body.lines.emplace_back(Vector2i(0, 100), Vector2i(100, 0));
-  body.lines.emplace_back(Vector2i(400, 0), Vector2i(500, 100));
-  int left = 60, right = 440;
-  body.clipLeft(left, 50);
-  body.clipRight(right, 50);
-  EXPECT_EQ(left, 60);
-  EXPECT_EQ(right, 440);
-  body.clipLeft(left, 75);
-  body.clipRight(right, 75);
-  EXPECT_EQ(left, 60);
-  EXPECT_EQ(right, 440);
-  body.clipLeft(left, 25);
-  body.clipRight(right, 25);
-  EXPECT_EQ(left, 75);
-  EXPECT_EQ(right, 425);
+  body.lines.emplace_back(Vector2i(0, 0), Vector2i(100, 100));
+  body.lines.emplace_back(Vector2i(400, 100), Vector2i(500, 0));
+  for(int y : {25, 75})
+  {
+    EXPECT_EQ(body.getRightEdge(y, 500), y);
+    EXPECT_EQ(body.getLeftEdge(y, 500), 500 - y);
+    for(int x : {60, 440})
+      EXPECT_EQ(body.isValidPoint(Vector2i(x, y)), y <= 60);
+  }
+}
+
+GTEST_TEST(MujocoProjection, leftBorderContactDoesNotLowerTheScanLimit)
+{
+  const CameraInfo info = camera();
+  BodyContour body;
+  body.cameraResolution = Vector2i(info.width, info.height);
+  // Project from u=-2 to u=0 or u=0.5. Neither reaches the next column.
+  for(float end : {126.f, 125.75f})
+    BodyContourProvider::addSegment(body, info, Vector3f(100, 127, 0), Vector3f(100, end, 10));
+  EXPECT_TRUE(body.lines.empty());
+  EXPECT_EQ(body.getMaxY(), info.height - 1);
+
+  // A vertical segment inside the image still intersects horizontal scans.
+  BodyContourProvider::addSegment(body, info, Vector3f(100, 0, 0), Vector3f(100, 0, 10));
+  ASSERT_EQ(body.lines.size(), 1u);
+  int x;
+  ASSERT_TRUE(body.lines.front().xAt(210, x));
+  EXPECT_EQ(x, 252);
 }
 
 GTEST_TEST(MujocoProjection, nearPlaneClipsBeforePerspectiveDivision)

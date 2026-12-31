@@ -257,11 +257,12 @@ namespace NeuralNetworkONNX
       session = Ort::Session(*env, model.filename.c_str(), sessionOptions);
 #else
       // CoreML caching does not work with parallelism
-      if(settings.useCoreML)
-        mutex().lock();
-      session = Ort::Session(environment(), model.filename.c_str(), sessionOptions);
-      if(settings.useCoreML)
-        mutex().unlock();
+      {
+        std::unique_lock cacheLock(mutex(), std::defer_lock);
+        if(settings.useCoreML)
+          cacheLock.lock();
+        session = Ort::Session(environment(), model.filename.c_str(), sessionOptions);
+      }
 #endif
       // Create the names, tensors, dimensions, sizes, and buffers for all inputs.
       for(size_t i = 0; i < session.GetInputCount(); i++)

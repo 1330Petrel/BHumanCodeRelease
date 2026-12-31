@@ -79,7 +79,8 @@ void BodyContourProvider::addSegment(BodyContour& contour, const CameraInfo& cam
     return;
   if(left.x() > right.x())
     std::swap(left, right);
-  if(right.x() < 0 || left.x() >= camera.width)
+  // An exclusive right end that truncates to column zero cannot limit either scan.
+  if(right.x() < 1. || left.x() >= camera.width)
     return;
 
   // yAt uses [left, right). Keep the last column and negative heights:

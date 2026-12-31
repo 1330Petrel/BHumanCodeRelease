@@ -111,26 +111,6 @@ STREAMABLE(BodyContour,
   void clipBottom(int x, int& y, int imageHeight) const;
 
   /**
-   * The method clips the left x coordinate of a horizontal line.
-   * It only considers descending clipping lines.
-   * @param x The original x coordinate of the left end of the horizontal line.
-   *          It will be replaced if necessary. Note that the resulting point
-   *          can be outside the image!
-   * @param y The y coordinate of the horizontal line.
-   */
-  void clipLeft(int& x, int y) const;
-
-  /**
-   * The method clips the right x coordinate of a horizontal line.
-   * It only considers ascending clipping lines.
-   * @param x The original x coordinate of the right end of the horizontal line.
-   *          It will be replaced if necessary. Note that the resulting point
-   *          can be outside the image!
-   * @param y The y coordinate of the horizontal line.
-   */
-  void clipRight(int& x, int y) const;
-
-  /**
    * @param y height of interest
    * @param imageWidth width of the current image
    * @return the x-position of the body contour's left edge in the image on height y

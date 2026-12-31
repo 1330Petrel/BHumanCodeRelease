@@ -32,32 +32,6 @@ void BodyContour::clipBottom(int x, int& y, int imageHeight) const
     y = imageHeight - 1;
 }
 
-void BodyContour::clipLeft(int& x, int y) const
-{
-  int xIntersection;
-  for(auto i = lines.cbegin(); i != lines.cend(); ++i)
-    if(i->p1.y() > i->p2.y())
-    {
-      if(i->xAt(y, xIntersection) && xIntersection > x)
-        x = xIntersection;
-      else if(i->p1.y() <= y && i->p2.x() > x) // below the entire segment
-        x = i->p2.x();
-    }
-}
-
-void BodyContour::clipRight(int& x, int y) const
-{
-  int xIntersection;
-  for(auto i = lines.cbegin(); i != lines.cend(); ++i)
-    if(i->p1.y() < i->p2.y())
-    {
-      if(i->xAt(y, xIntersection) && xIntersection < x)
-        x = xIntersection;
-      else if(i->p2.y() <= y && i->p1.x() < x) // below the entire segment
-        x = i->p1.x();
-    }
-}
-
 int BodyContour::getLeftEdge(int y, int imageWidth) const
 {
   int x = imageWidth;

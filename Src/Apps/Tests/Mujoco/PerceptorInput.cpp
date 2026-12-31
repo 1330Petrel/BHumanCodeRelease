@@ -1,8 +1,10 @@
 #include "Modules/Perception/MultiPerceptors/PerceptorDiagnostics.h"
 #include "Modules/Perception/MultiPerceptors/PerceptorInput.h"
+#include "Modules/Perception/MultiPerceptors/PerceptorOutput.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <filesystem>
+#include <limits>
 #include <vector>
 
 namespace
@@ -94,6 +96,70 @@ GTEST_TEST(PerceptorInput, planarBgrAndPadding)
                               [](float value) { return value == 114.f; }));
     }
   }
+}
+
+GTEST_TEST(PerceptorOutput, preserveTensorAndBreakScoreTiesInGridOrder)
+{
+  for(const PerceptorInput layout : {PerceptorInput{544, 448}, {640, 480}})
+  {
+    std::vector<float> raw(layout.boxCount() * 7);
+    // Three overlapping boxes. A tied robot survives suppression of the second ball.
+    for(int i = 0; i < 3; ++i)
+    {
+      raw[7 * i] = .5f - i + (i == 1 ? .125f : 0.f);
+      raw[7 * i + 1] = .5f;
+      raw[7 * i + 4] = .75f;
+      raw[7 * i + (i == 2 ? 6 : 5)] = 1.f;
+    }
+    // First cell at stride 16, then last cell at stride 32 including padding.
+    const unsigned mid = 7 * (layout.width / 8) * (layout.width / 8);
+    raw[mid + 4] = raw[mid + 5] = 1.f;
+    raw[mid + 2] = std::log(2.f);
+    raw[raw.size() - 3] = raw.back() = 1.f;
+    const auto before = raw;
+
+    std::vector<PerceptorOutput::Prediction> boxes;
+    ASSERT_TRUE(PerceptorOutput::decode(layout, raw, .45f, .5f, boxes));
+    EXPECT_EQ(raw, before);
+    ASSERT_EQ(boxes.size(), 4u);
+    EXPECT_FLOAT_EQ(boxes[0].width, 32.f);
+    EXPECT_FLOAT_EQ(boxes[0].height, 16.f);
+    EXPECT_FLOAT_EQ(boxes[0].topLeft.x(), -16.f);
+    EXPECT_FLOAT_EQ(boxes[1].center.x(), layout.width - 32.f);
+    EXPECT_FLOAT_EQ(boxes[1].center.y(), layout.width - 32.f);
+    EXPECT_FLOAT_EQ(boxes[2].center.x(), 4.f);
+    EXPECT_EQ(boxes[2].type, PerceptorOutput::ObjectType::ball);
+    EXPECT_EQ(boxes[3].type, PerceptorOutput::ObjectType::robot);
+  }
+}
+
+GTEST_TEST(PerceptorOutput, rejectInvalidFrameBeforePublishingAnyBox)
+{
+  const PerceptorInput layout{544, 448};
+  std::vector<float> raw(layout.boxCount() * 7);
+  raw[4] = raw[5] = raw[11] = raw[13] = 1.f;
+  std::vector<PerceptorOutput::Prediction> boxes;
+  const auto reject = [&](size_t column, float value)
+  {
+    ASSERT_TRUE(PerceptorOutput::decode(layout, raw, .45f, .5f, boxes));
+    ASSERT_EQ(boxes.size(), 2u);
+    const float original = raw[7 + column];
+    raw[7 + column] = value;
+    EXPECT_FALSE(PerceptorOutput::decode(layout, raw, .45f, .5f, boxes));
+    EXPECT_TRUE(boxes.empty());
+    raw[7 + column] = original;
+  };
+  for(size_t column = 0; column < 7; ++column)
+  {
+    reject(column, std::numeric_limits<float>::infinity());
+    reject(column, std::numeric_limits<float>::quiet_NaN());
+  }
+  reject(0, 1e15f);
+  reject(2, 90.f);
+  reject(3, -200.f);
+  reject(4, 1.5f);
+  raw.pop_back();
+  EXPECT_FALSE(PerceptorOutput::decode(layout, raw, .45f, .5f, boxes));
 }
 
 GTEST_TEST(PerceptorDiagnostics, rawHashesAndCandidateOrder)

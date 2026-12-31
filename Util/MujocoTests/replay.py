@@ -71,6 +71,10 @@ class Replay(unittest.TestCase):
             ("overflow", [row(4294967296)], "unsigned decimal timestamp"),
             ("repeat", [row(1200), row(1200)], "strictly increasing"),
             ("backwards", [row(1200), row(1199)], "strictly increasing"),
+            ("joined-dimensions", [row(1200).replace("272\t448", "272+448")], "separator"),
+            ("joined-focals", [row(1200).replace("300\t300", "300+300")], "separator"),
+            ("reflection", [row(1200).replace("\t0\t1\t0\t", "\t0\t-1\t0\t")], "camera rotation"),
+            ("scaled", [row(1200).replace("0.6", "0.5")], "camera rotation"),
             ("extra", [row(1200, modeling=True) + "\t1000000\t1"], "trailing manifest"),
             ("missing-odometry", [row(1200)], "odometry"),
         ]:
@@ -140,6 +144,15 @@ class Replay(unittest.TestCase):
         self.assertEqual(result.stdout.count("RNG seed 1729"), 1)
         self.check_rows(stamps, 1)
         self.assertEqual([p["timestamp"] for p in rows(self.estimates)], stamps)
+
+    def test_wide_camera(self):
+        self.fixture("wide", [row(1200, 320, 480)])
+        self.image.write_bytes(bytes([100, 128, 100, 128]) * (320 * 480))
+        result = subprocess.run(self.command, stdout=subprocess.PIPE, timeout=90, **self.options)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.check_rows([1200], 0)
+        frame, = rows(self.output)
+        self.assertEqual((frame["width"], frame["height"]), (640, 480))
 
     def test_live_partial_row(self):
         for complete in (False, True):

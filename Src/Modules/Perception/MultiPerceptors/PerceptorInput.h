@@ -24,13 +24,19 @@ struct PerceptorInput
            pairs == static_cast<unsigned>(width / 2) && rows == static_cast<unsigned>(height);
   }
 
+  unsigned boxCount() const
+  {
+    const unsigned grid = static_cast<unsigned>(width / 32);
+    return grid * grid * (16 + 4 + 1); // strides 8, 16, 32
+  }
+
   // CompiledNN skips the batch dimension in rank()/dims(), but not in size().
   template<typename Tensor> bool accepts(const Tensor& input, const Tensor& output) const
   {
     if(!supported())
       return false;
     const unsigned side = static_cast<unsigned>(width);
-    const unsigned boxes = (side / 32) * (side / 32) * (16 + 4 + 1); // strides 8, 16, 32
+    const unsigned boxes = boxCount();
     return input.rank() == 3 && input.dims(0) == 3 && input.dims(1) == side && input.dims(2) == side &&
            input.size() == 3 * side * side && output.rank() == 2 && output.dims(0) == boxes &&
            output.dims(1) == 7 && output.size() == boxes * 7;
