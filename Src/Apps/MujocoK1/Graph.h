@@ -10,6 +10,9 @@ namespace MujocoK1
   {
     std::filesystem::path root;
     Vision vision = Vision::rgb;
+    unsigned cameraHz = 30;
+    bool touchlineBall = false;
+    bool diagnostics = false;
     unsigned team = 31;
     unsigned opponent = 32;
     unsigned player = 1;

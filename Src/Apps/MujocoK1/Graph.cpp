@@ -1,6 +1,7 @@
 /** Runs the native K1 module graph against a sensor/actuator stream owned by MuJoCo. */
 
 #include "Graph.h"
+#include "Heading.h"
 #include "Transport.h"
 #include "Modules/Perception/MultiPerceptors/PerceptorDiagnostics.h"
 #include "Representations/Sensing/SensorDataHistory.h"
@@ -16,6 +17,7 @@
 #include "Platform/SystemCall.h"
 #include "Platform/Time.h"
 #include "Representations/Communication/GameControllerData.h"
+#include "Representations/Configuration/BallSpecification.h"
 #include "Representations/Configuration/JointCalibration.h"
 #include "Representations/Configuration/MotorParameters.h"
 #include "Representations/Infrastructure/CameraImage.h"
@@ -31,6 +33,8 @@
 #include "Representations/MotionControl/DampingState.h"
 #include "Representations/MotionControl/MotionInfo.h"
 #include "Representations/MotionControl/MotionRequest.h"
+#include "Representations/MotionControl/OdometryData.h"
+#include "Representations/Sensing/FallDownState.h"
 #include "Representations/Perception/BallPercepts/BallPercept.h"
 #include "Representations/Perception/ImagePreprocessing/CameraMatrix.h"
 #include "Representations/Perception/ObstaclePercepts/RobotPercept.h"
@@ -140,14 +144,26 @@ namespace
   thread_local unsigned activeTimestamp = clockOrigin - 1;
   const Sample startup;
 
-  bool setActive(bool camera)
+  // Snapshot admission before draining packets. Work admitted during a drain
+  // has its own trigger and must see the packets published before that trigger.
+  class K1Container : public ModuleContainer
   {
-    active = exchange.current(camera);
-    if(!active)
-      return false;
-    activeTimestamp = camera ? active->cameraTimestamp() : active->timestamp();
-    return true;
-  }
+    const bool camera;
+
+  public:
+    K1Container(const Settings& settings, const Configuration& config, size_t index) :
+      ModuleContainer(settings, "MujocoK1", config, index, nullptr),
+      camera(config.threads[index].name != "Motion")
+    {}
+
+    bool main() override
+    {
+      active = exchange.current(camera);
+      if(active)
+        activeTimestamp = camera ? active->cameraTimestamp() : active->timestamp();
+      return ModuleContainer::main();
+    }
+  };
 
   void seedThread(unsigned offset)
   {
@@ -202,6 +218,7 @@ namespace
 
 MODULE(MujocoK1Provider,
 {,
+  REQUIRES(BallSpecification),
   PROVIDES_WITHOUT_MODIFY(CameraImage),
   PROVIDES(CameraInfo),
   PROVIDES(CameraMatrix),
@@ -251,7 +268,7 @@ class MujocoK1Provider : public MujocoK1ProviderBase
     const Sample& data = sample();
     camera.width = width;
     camera.height = height;
-    camera.frameRate = 30;
+    camera.frameRate = static_cast<int>(options.cameraHz);
     constexpr std::array<float, 4> startupIntrinsics{420.f, 420.f, 272.f, 224.f};
     const auto& [fx, fy, cx, cy] = !data.hasImage ? startupIntrinsics : data.intrinsics;
     camera.opticalCenter = Vector2f(cx, cy);
@@ -280,11 +297,11 @@ class MujocoK1Provider : public MujocoK1ProviderBase
   void update(BallPercept& ball) override
   {
     ball = BallPercept();
+    ball.radiusOnField = theBallSpecification.radius;
     if(sample().ballStatus != 1)
       return;
     ball.status = BallPercept::seen;
     ball.positionOnField = 1000.f * Eigen::Map<const Vector2f>(sample().ball.data());
-    ball.radiusOnField = 95.f;
     ball.covarianceOnField = Matrix2f::Identity() * 2500.f;
   }
 
@@ -297,7 +314,8 @@ class MujocoK1Provider : public MujocoK1ProviderBase
     game.timeLastPacketReceived = timestamp();
     game.isTrueData = true;
     game.playersPerTeam = static_cast<uint8_t>(options.players);
-    game.competitionType = COMPETITION_TYPE_LARGE;
+    game.competitionType = options.location == "MField" ? COMPETITION_TYPE_MIDDLE :
+                           options.location == "SField" ? COMPETITION_TYPE_SMALL : COMPETITION_TYPE_LARGE;
     game.gamePhase = GAME_PHASE_NORMAL;
     game.state = static_cast<uint8_t>(data.gameState);
     game.setPlay = SET_PLAY_NONE;
@@ -359,6 +377,7 @@ class MujocoK1Motion : public Motion
 {
   unsigned lastTimestamp = 0;
   unsigned tracedRequestTimestamp = 0;
+  Heading heading;
   bool completed = false;
   bool initialized = false;
 
@@ -366,7 +385,7 @@ class MujocoK1Motion : public Motion
   {
     // beforeFrame precedes module construction and execution on this thread.
     seedThread(0);
-    if(setActive(false) && timestamp() != lastTimestamp)
+    if(active && timestamp() != lastTimestamp)
     {
       if(options.traceTiming)
       {
@@ -387,6 +406,16 @@ class MujocoK1Motion : public Motion
     return false;
   }
 
+  void beforeModules() override
+  {
+    Motion::beforeModules();
+    if(!active)
+      return;
+    const bool upright = representation<FallDownState>("FallDownState").state == FallDownState::upright;
+    auto& preview = static_cast<OdometryDataPreview&>(Blackboard::getInstance()["OdometryDataPreview"]);
+    preview.rotationOffsetAtStart = heading.previewOffset(active->angle, upright);
+  }
+
   void afterModules() override
   {
     if(!initialized)
@@ -396,6 +425,14 @@ class MujocoK1Motion : public Motion
     }
     if(!active)
       return;
+    if(options.diagnostics)
+    {
+      const auto& ball = representation<BallSpecification>("BallSpecification");
+      const auto& odometry = representation<OdometryData>("OdometryData");
+      std::fprintf(stderr, "MujocoK1 diagnostic {\"stage\":\"motion\",\"step\":%u,\"odometry\":%.9g,"
+                           "\"radius_mm\":%g,\"mass_kg\":%g}\n",
+                   active->step, float(odometry.rotation), ball.radius, ball.mass);
+    }
     const auto& request = representation<JointRequest>("JointRequest");
     const auto& motors = representation<MotorParameters>("MotorParameters");
     const auto& calibration = representation<JointCalibration>("JointCalibration");
@@ -443,7 +480,7 @@ class MujocoK1Color : public Perception
   bool beforeFrame() override
   {
     seedThread(1);
-    if(setActive(true) && timestamp() != lastTimestamp)
+    if(active && timestamp() != lastTimestamp)
       return true;
     active.reset();
     return false;
@@ -459,6 +496,11 @@ class MujocoK1Color : public Perception
     if(!active)
       return;
     const auto& percept = representation<BallPercept>("BallPercept");
+    if(options.diagnostics)
+      std::fprintf(stderr, "MujocoK1 diagnostic {\"stage\":\"color\",\"step\":%u,\"camera_hz\":%d,"
+                           "\"radius_mm\":%g,\"percept_radius_mm\":%g}\n",
+                   active->step, int(representation<CameraInfo>("CameraInfo").frameRate),
+                   representation<BallSpecification>("BallSpecification").radius, percept.radiusOnField);
     std::lock_guard lock(exchange.mutex);
     exchange.pendingObservation.ballStatus = int(percept.status);
     exchange.pendingObservation.ballX = percept.positionOnField.x() * 0.001f;
@@ -487,7 +529,7 @@ class MujocoK1Cognition : public Cognition
   bool beforeFrame() override
   {
     seedThread(2);
-    if(setActive(true) && Cognition::beforeFrame())
+    if(active && Cognition::beforeFrame())
     {
       if(options.traceTiming)
         startedNs = timingNs();
@@ -520,6 +562,10 @@ class MujocoK1Cognition : public Cognition
       return;
     const auto& request = representation<MotionRequest>("MotionRequest");
     const auto& ball = representation<BallModel>("BallModel");
+    if(options.diagnostics)
+      std::fprintf(stderr, "MujocoK1 diagnostic {\"stage\":\"cognition\",\"step\":%u,\"radius_mm\":%g,\"competition\":%u}\n",
+                   active->step, representation<BallSpecification>("BallSpecification").radius,
+                   unsigned(representation<GameControllerData>("GameControllerData").competitionType));
     std::lock_guard lock(exchange.mutex);
     exchange.pendingObservation.requestedMotion = int(request.motion);
     exchange.pendingObservation.lastSeenMs = sourceStamp(ball.timeWhenLastSeen);
@@ -649,7 +695,7 @@ struct MujocoK1::Graph::Robot
   Robot(const Settings& settings, const Configuration& config) : debug(settings, config)
   {
     for(size_t index = 0; index < config.threads.size(); ++index)
-      threads.push_back(std::make_unique<ModuleContainer>(settings, "MujocoK1", config, index, nullptr));
+      threads.push_back(std::make_unique<K1Container>(settings, config, index));
     for(size_t index = 0; index < threads.size(); ++index)
     {
       for(const auto& sender : threads)
@@ -697,6 +743,13 @@ Graph::Graph(const SettingsArgs& args)
                     options.red ? Settings::red : Settings::blue,
                     options.red ? Settings::red : Settings::blue,
                     options.player, options.location, "Default", 0);
+  if(options.touchlineBall)
+  {
+    const auto profile = options.root / "Config/Scenarios/MujocoK1Touchline/K1";
+    if(!std::filesystem::is_regular_file(profile / "ballSpecification.cfg"))
+      throw std::runtime_error("missing Touchline ball specification");
+    settings.searchPath.insert(settings.searchPath.begin(), profile.string() + "/");
+  }
   File::setSearchPath(settings.searchPath);
   Time::initialize();
   Time::setSimulatedTime(true);

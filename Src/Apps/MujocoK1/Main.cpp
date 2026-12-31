@@ -4,6 +4,7 @@
 #include "Transport.h"
 #include "Representations/Communication/GameControllerData.h"
 #include <algorithm>
+#include <cstdlib>
 #include <iostream>
 
 using namespace MujocoK1;
@@ -29,6 +30,16 @@ namespace
         options.vision = Vision::geometry;
       else if(option == "--vision" && value == "external")
         options.vision = Vision::external;
+      else if(option == "--camera-hz")
+      {
+        options.cameraHz = parseUnsigned(value, 1000 / motionPeriodMs);
+        if(!options.cameraHz)
+          throw std::runtime_error("expected positive --camera-hz");
+      }
+      else if(option == "--ball-profile" && (value == "default" || value == "touchline"))
+        options.touchlineBall = value == "touchline";
+      else if(option == "--diagnostics" && (value == "on" || value == "off"))
+        options.diagnostics = value == "on";
       else if(option == "--team")
         options.team = parseUnsigned(value, 255);
       else if(option == "--opponent-team")
@@ -44,11 +55,18 @@ namespace
       else if(option == "--active-players" || option == "--opponent-active-players")
       {
         auto& players = option == "--active-players" ? options.activePlayers : options.activeOpponents;
+        if(!players.empty())
+          throw std::runtime_error("repeated roster option: " + option);
         if(value.empty() || value.back() == ',')
           throw std::runtime_error("empty K1 player number");
         std::istringstream roster(value);
         for(std::string number; std::getline(roster, number, ',');)
-          players.push_back(parseUnsigned(number, 255));
+        {
+          const auto player = parseUnsigned(number, 255);
+          if(std::find(players.begin(), players.end(), player) != players.end())
+            throw std::runtime_error("duplicate player in " + option);
+          players.push_back(player);
+        }
       }
       else if(option == "--side" && (value == "blue" || value == "red"))
         options.red = value == "red";
@@ -66,7 +84,10 @@ namespace
        std::any_of(options.activeOpponents.begin(), options.activeOpponents.end(), outsideRoster) ||
        std::find(options.activePlayers.begin(), options.activePlayers.end(), options.player) == options.activePlayers.end())
       throw std::runtime_error("active players must belong to the K1 roster and contain --player");
-    if(!std::filesystem::is_directory(options.root / "Config/Locations" / options.location))
+    // Competition rules and the loaded directory must match even on case-insensitive volumes.
+    const auto locations = std::filesystem::directory_iterator(options.root / "Config/Locations");
+    if(std::none_of(begin(locations), end(locations), [&](const auto& entry)
+       { return entry.path().filename() == options.location && entry.is_directory(); }))
       throw std::runtime_error("unknown B-Human location: " + options.location);
     if(const char* trace = std::getenv("BH_K1_TIMING"))
       options.traceTiming = std::string_view(trace) == "1";
@@ -81,6 +102,9 @@ namespace
     if(options.traceTiming)
       std::fprintf(stderr, "MujocoK1 timing {\"stage\":\"header\",\"clock\":\"%s\"}\n", timingClockName);
 
+    // Each simulated player owns its own ONNX pool.
+    if(setenv("BH_ONNX_THREADS", "1", 0) != 0)
+      throw std::runtime_error("cannot configure K1 inference threads");
     Graph graph(options);
     wire.ready(events);
     Admission admission;

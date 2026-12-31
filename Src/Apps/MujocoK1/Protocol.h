@@ -1,6 +1,8 @@
 #pragma once
 
+#include "Network/RoboCupGameControlData.h"
 #include "RobotParts/Joints.h"
+#include "Tools/Math/CameraRotation.h"
 #include <array>
 #include <cctype>
 #include <charconv>
@@ -133,12 +135,12 @@ namespace MujocoK1
     s.captureMs = s.action == Action::step ? s.sourceMs : number();
     if(s.action == Action::observeRgb)
       s.chroma420 = number(1);
-    s.gameState = number(4);
+    s.gameState = number(STATE_FINISHED);
     s.kickingTeam = number(255);
     if(!(header >> s.secondsRemaining) || s.secondsRemaining < -32768 || s.secondsRemaining > 32767 ||
        !std::isspace(header.peek()))
       throw std::runtime_error("invalid STEP game clock");
-    s.penalty = number(255);
+    s.penalty = number(PENALTY_SUBSTITUTE);
     const unsigned w = number(), h = number();
     s.hasImage = w || h;
     if(s.hasImage && (w != width || h != height))
@@ -163,7 +165,7 @@ namespace MujocoK1
        (vision == Vision::rgb && s.ballStatus != -1) ||
        (vision == Vision::geometry && s.hasImage) ||
        (vision == Vision::external && s.hasImage && s.ballStatus < 0) ||
-       (s.hasImage && (s.intrinsics[0] <= 0 || s.intrinsics[1] <= 0)))
+       (s.hasImage && (s.intrinsics[0] <= 0 || s.intrinsics[1] <= 0 || !CameraRotation::isValid(s.cameraRotation))))
       throw std::runtime_error("STEP fields are outside the selected observation contract");
     return s;
   }

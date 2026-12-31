@@ -11,11 +11,21 @@ cmake --build Build/macOS/CMake/Develop --target MujocoK1 -j 6
 k1="$PWD/Build/macOS/MujocoK1/Develop/MujocoK1"
 python3 Util/MujocoTests/transport.py --binary "$k1" --config "$PWD/Config" \
   --output "$(mktemp -d)/transport"
+python3 Util/MujocoTests/profiles.py --binary "$k1" --config "$PWD/Config"
 ~~~
 
 For a host session pass `--root PATH` pointing at a directory containing Config. Keep model caches private to the run. Select `--team`, `--opponent-team`, `--side blue|red`, `--player`, `--players` and optionally comma-separated `--active-players` and `--opponent-active-players`. The active home list must include the current shirt number. Keep the same roster, seed (`--seed`), model files and configuration across transport comparisons.
 
-The default location is LField. Select `--location BeijingSim` for the 22 × 14 m simulation with 80 mm markings. The near penalty-area corners are at (±6, ±4) m. The goal front axes lie at x = ±11 m, y = ±1.55 m. A 50 mm tube radius gives 3 m clear width and 1.5 m clear height. Replace starting priors with the actual lineup. Check both line and post coordinates before interpreting localization differences.
+Each player defaults to one ONNX thread. Set `BH_ONNX_THREADS` before startup to override the process budget. Supply each roster once with distinct shirt numbers. Omit the opponent list if there are no active opponents.
+
+The default location is LField. Use the exact directory name. SField and MField select the small and middle competitions. All other locations use the large competition. Select `--location BeijingSim` for the 22 × 14 m simulation with 80 mm markings. The near penalty-area corners are at (±6, ±4) m. The goal front axes lie at x = ±11 m, y = ±1.55 m. A 50 mm tube radius gives 3 m clear width and 1.5 m clear height. Replace starting priors with the actual lineup. Check both line and post coordinates before interpreting localization differences.
+
+## Sensor settings
+
+- `--camera-hz N` declares the nominal integer frame rate (1–100, default 30). The sender schedules exposures. For 20 Hz at 100 Hz Motion, send one exposure every five ticks.
+- `--ball-profile default` uses the native K1 ball (95 mm, 300 g). Explicitly select `--ball-profile touchline` for the [110 mm, 410 g simulation ball](Config/Scenarios/MujocoK1Touchline/K1/ballSpecification.cfg). This setting also supplies the radius for external and geometry percepts. The estimator retains a constant deceleration prior of 0.30 m/s². A matched radius alone does not validate rolling friction.
+- The first real Motion sample defines zero heading. Supply the original ZYX angles, including yaw, on every tick. While the torso is tilted by 45° or more, the bridge accumulates relative twist about ground Z until an upright state confirms recovery. The native fall logic still defers rotation during a fall. A tilted start uses the sender's yaw convention. A horizontal half-turn has undefined twist and leaves heading unchanged.
+- `--diagnostics on` adds JSON records prefixed by `MujocoK1 diagnostic ` on stderr. Check the effective radius on all three threads, mass in kg and relative odometry angle in radians on Motion, frame rate and percept radius on Color, and competition type on Cognition. This stream is off by default. Keep it off when measuring latency.
 
 ## Protocol
 
@@ -36,7 +46,7 @@ Append the following fields in order.
 1. Game state, kicking team, seconds remaining and penalty.
 2. Width, height, fx, fy, cx and cy in pixels. The next three numbers give camera position in robot coordinates in mm. Nine row-major numbers rotate camera axes into robot axes (forward, left, up).
 3. Ball x and y in metres and a marker (−1 absent, 0 missed, 1 seen). Use `--vision rgb` with marker −1 for native perception. `external` replaces the ball observation. `geometry` also bypasses native robot perception. Reserve geometry for diagnostic controls. Do not send reference truth to a policy. A 0 × 0 observation has no payload and marks camera geometry invalid.
-4. Left and right foot loads, three accelerations in m/s², three angular velocities in rad/s, then roll, pitch and yaw in radians for Rz Ry Rx. Finish with three arrays of 22 joint positions, velocities and torques in joint enum order omitting waistYaw.
+4. Left and right foot loads (validated but unused by the K1 graph), three accelerations in m/s², three angular velocities in rad/s, then roll, pitch and yaw in radians for Rz Ry Rx. Finish with three arrays of 22 joint positions, velocities and torques in joint enum order omitting waistYaw.
 
 YUYV is 544 × 448 × 2 bytes, RGB is 544 × 448 × 3 bytes. Both are tightly packed top row first. Chroma flag 0 averages adjacent horizontal pixels. Flag 1 averages each 2 × 2 block and reuses its chroma on the second row. Preserve the integer coefficients, clipping and rounding in [the converter](Src/Apps/MujocoK1/RgbToYuyv.h).
 

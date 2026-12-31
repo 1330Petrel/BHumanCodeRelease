@@ -32,6 +32,12 @@ GTEST_TEST(K1Protocol, RejectsMalformedHeadersBeforeReadingPixels)
   EXPECT_THROW(parse(packet("OBS_RGB 1 10 11 0", "544 448")), std::runtime_error);
   EXPECT_THROW(parse(packet("OBS_RGB 1 10 5 2", "544 448")), std::runtime_error);
   EXPECT_THROW(parse(packet("OBS 1 10 5", "544 448")), std::runtime_error);
+  std::string reflected = packet("STEP 0 0", "544 448");
+  reflected.replace(reflected.find("1 0 0 0 1"), 1, "-1");
+  EXPECT_THROW(parse(reflected), std::runtime_error);
+  std::string penalty = packet("STEP 0 0");
+  penalty.replace(penalty.find("590 0"), 5, "590 14");
+  EXPECT_THROW(parse(penalty), std::runtime_error);
   EXPECT_THROW(parse(packet("OBS_RGB 1 10 5 1")), std::runtime_error);
   EXPECT_THROW(parse(packet("STEP 0 0", "0 0", 1)), std::runtime_error);
 }
