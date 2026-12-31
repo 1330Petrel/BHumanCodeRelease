@@ -63,3 +63,17 @@ GTEST_TEST(Rotation, AngleAxisPackaging)
         "\naa.axis: \n" << aa.axis();
   }
 }
+
+GTEST_TEST(Rotation, EulerPoles)
+{
+  for(float pitch : {-pi / 2.f, pi / 2.f})
+    for(float roll : {-.7f, 0.f, .7f})
+      for(float yaw : {-.4f, 0.f, 2.8f})
+      {
+        const Quaternionf q = Rotation::Euler::fromAngles(roll, pitch, yaw);
+        const Vector3f angles = Rotation::Euler::getAngles(q);
+        EXPECT_TRUE(angles.allFinite());
+        EXPECT_EQ(angles.z(), 0.f);
+        EXPECT_TRUE(Rotation::Euler::fromAngles(angles).toRotationMatrix().isApprox(q.toRotationMatrix(), 2e-6f));
+      }
+}

@@ -2,16 +2,6 @@
 
 class Time
 {
-private:
-  static unsigned long long base; /**< An offset used to convert the time to the time provided by this class. */
-  static unsigned long long threadTimebase; /**< An offset used to convert the thread time to the time provided by this class. */
-
-#ifndef TARGET_ROBOT
-  static bool isInitialized; /**< Whether the system time is initialized. */
-  static bool isTimeSimulated; /**< Whether only simulated time is used. */
-  static int simulatedTime; /**< The offset of the simulated time. */
-#endif
-
 public:
   /** returns the current system time in milliseconds*/
   static unsigned getCurrentSystemTime();
@@ -22,10 +12,7 @@ public:
   /** returns an offset used to convert the time to the time provided by this class. */
   static unsigned long long getSystemTimeBase();
 
-  /**
-   * The function returns the thread cpu time of the calling thread in microseconds.
-   * return thread cpu time of the calling thread
-   */
+  /** Per-thread microseconds, measured as CPU time on Linux/macOS and elapsed time on Windows. */
   static unsigned long long getCurrentThreadTime();
 
   /** returns the time since aTime*/
@@ -48,13 +35,6 @@ public:
   static void addSimulatedTime(int dt);
 #endif
 };
-
-inline unsigned long long Time::getSystemTimeBase()
-{
-  if(!base)
-    static_cast<void>(getRealSystemTime());
-  return base;
-}
 
 inline int Time::getTimeSince(unsigned aTime)
 {

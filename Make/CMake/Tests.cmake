@@ -4,20 +4,21 @@ set(TESTS_OUTPUT_DIR "${OUTPUT_PREFIX}/Build/${PLATFORM}/Tests/$<CONFIG>")
 file(GLOB_RECURSE TESTS_SOURCES CONFIGURE_DEPENDS
     "${TESTS_ROOT_DIR}/*.cpp" "${TESTS_ROOT_DIR}/*.h")
 
-if(MACOS AND NOT DEFINED ENV{NO_XCTEST})
-  list(APPEND TESTS_SOURCES "${TESTS_ROOT_DIR}/Test.mm")
+if(MINIMAL_PROJECT)
+  add_executable(Tests EXCLUDE_FROM_ALL ${TESTS_SOURCES})
+else()
+  add_executable(Tests MACOSX_BUNDLE ${TESTS_SOURCES})
+  set_property(TARGET Tests PROPERTY MACOSX_BUNDLE_INFO_PLIST "${TESTS_ROOT_DIR}/Info.plist")
+  set_property(TARGET Tests PROPERTY XCODE_GENERATE_SCHEME ON)
+  set_property(TARGET Tests PROPERTY XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@loader_path/../../../../../../../Util/onnxruntime/lib/${PLATFORM}")
+  if(MACOS AND NOT DEFINED ENV{NO_XCTEST})
+    target_sources(Tests PRIVATE "${TESTS_ROOT_DIR}/Test.mm")
+    set_property(TARGET Tests PROPERTY XCODE_PRODUCT_TYPE "com.apple.product-type.bundle.unit-test")
+  endif()
 endif()
-
-add_executable(Tests MACOSX_BUNDLE ${TESTS_SOURCES})
 
 set_property(TARGET Tests PROPERTY RUNTIME_OUTPUT_DIRECTORY "${TESTS_OUTPUT_DIR}")
 set_property(TARGET Tests PROPERTY FOLDER Apps)
-set_property(TARGET Tests PROPERTY MACOSX_BUNDLE_INFO_PLIST "${TESTS_ROOT_DIR}/Info.plist")
-set_property(TARGET Tests PROPERTY XCODE_GENERATE_SCHEME ON)
-if(NOT DEFINED ENV{NO_XCTEST})
-  set_property(TARGET Tests PROPERTY XCODE_PRODUCT_TYPE "com.apple.product-type.bundle.unit-test")
-endif()
-set_property(TARGET Tests PROPERTY XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@loader_path/../../../../../../../Util/onnxruntime/lib/${PLATFORM}")
 
 target_include_directories(Tests PRIVATE "${TESTS_ROOT_DIR}")
 

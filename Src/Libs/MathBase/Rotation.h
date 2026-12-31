@@ -136,8 +136,10 @@ inline Vector3f Rotation::Euler::getAngles(const Quaternionf& rot)
   }
   else
   {
-    const float x = std::atan2(mat(0, 1), mat(0, 2)); // x = +-z + atan2(...) , but we set z = 0...
-    const float y = -std::asin(m20);
+    // With yaw fixed to zero, the second row encodes x - z at +pi/2
+    // and x + z at -pi/2. Rounding can put m20 outside asin's domain.
+    const float x = std::atan2(-mat(1, 2), mat(1, 1));
+    const float y = std::atan2(-m20, std::hypot(mat(0, 0), mat(1, 0)));
 
     return Vector3f(x, y, 0.f);
   }
