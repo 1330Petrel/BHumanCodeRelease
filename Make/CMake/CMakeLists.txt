@@ -455,6 +455,7 @@ include("../CMake/B-Human.cmake")
 
 if(BUILD_DESKTOP)
   if(NOT PYTHON_ONLY)
+    include("../CMake/Mujoco.cmake")
     include("../CMake/Tests.cmake")
   endif()
   include("../CMake/Python.cmake")

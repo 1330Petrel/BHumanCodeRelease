@@ -11,6 +11,7 @@
  */
 
 #include "BallPhysics.h"
+#include "Math/BHMath.h"
 #include "Math/Eigen.h"
 #include "Platform/BHAssert.h"
 #include <limits>

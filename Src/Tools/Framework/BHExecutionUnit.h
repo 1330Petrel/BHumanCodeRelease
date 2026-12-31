@@ -6,6 +6,8 @@
  * @author Arne Hasselbring
  */
 
+#pragma once
+
 #include "Representations/Infrastructure/GameState.h"
 #include "Framework/FrameExecutionUnit.h"
 #include <string>
