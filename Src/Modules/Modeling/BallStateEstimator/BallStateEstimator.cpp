@@ -49,6 +49,7 @@ void BallStateEstimator::init()
 
 void BallStateEstimator::reset()
 {
+  lastBallPercept.timeWhenSeen = 0;
   stationaryBalls.clear();
   rollingBalls.clear();
   stationaryBalls.reserve(maxNumberOfHypotheses * 2);
@@ -192,7 +193,7 @@ void BallStateEstimator::motionUpdate(BallModel& ballModel)
                        odometryTranslationCov, fixedOdometryRotationDeviationRotation, theBallSpecification, deltaTime);
 
   // odometry update for the buffered ball percept (if it is new enough)
-  if(theFrameInfo.getTimeSince(lastBallPercept.timeWhenSeen) < lastBallPerceptTimeout)
+  if(previousBallPerceptAge(lastBallPercept, theFrameInfo, lastBallPerceptTimeout))
   {
     transformBallPercept(lastBallPercept, fixedOdometryRotation, fixedOdometryTranslation);
     const Vector2f squaredOdometryRotationDeviationTranslation = (fixedOdometryRotationDeviationRotation * lastBallPercept.positionOnField - lastBallPercept.positionOnField).cwiseAbs2();
@@ -291,11 +292,9 @@ void BallStateEstimator::createNewFilters(const Vector2f& ballPercept, const flo
   stationaryBalls.push_back(newStationaryBall);
 
   // Try to create a new filter for a rolling ball (if a second observation is available)
-  if(theFrameInfo.getTimeSince(lastBallPercept.timeWhenSeen) < lastBallPerceptTimeout)
+  if(const int age = previousBallPerceptAge(lastBallPercept, theFrameInfo, lastBallPerceptTimeout))
   {
-    const float deltaTime = static_cast<float>(theFrameInfo.getTimeSince(lastBallPercept.timeWhenSeen)) * 0.001f; // in seconds
-    if(deltaTime <= 0.f) // Not sure, if all equations make sense, when time is running backwards...
-      return;
+    const float deltaTime = static_cast<float>(age) * 0.001f;
     Vector2f ballVelocity = BallPhysics::velocityAfterDistanceForTime(lastBallPercept.positionOnField, ballPercept, deltaTime, theBallSpecification);
     const float ballSpeed = ballVelocity.norm();
     if(ballSpeed > minSpeed && ballSpeed < theBallSpecification.ballSpeedUpperBound) // Do not generate slow or very fast balls

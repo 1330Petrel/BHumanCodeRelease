@@ -256,7 +256,9 @@ public:
     // Marginalize over the velocity.
     sbkf.x = x.topRows<2>();
     sbkf.P = P.topLeftCorner<2, 2>();
-    sbkf.lastPosition = sbkf.x;
+    // The foot collision check still needs the path swept during this frame.
+    sbkf.lastPosition = lastPosition;
+    sbkf.timeOfLastCollision = timeOfLastCollision;
     sbkf.radius = radius;
     sbkf.numOfMeasurements = numOfMeasurements;
     sbkf.nllOfMeasurements = nllOfMeasurements;

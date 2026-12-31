@@ -77,3 +77,15 @@ GTEST_TEST(Rotation, EulerPoles)
         EXPECT_TRUE(Rotation::Euler::fromAngles(angles).toRotationMatrix().isApprox(q.toRotationMatrix(), 2e-6f));
       }
 }
+
+GTEST_TEST(Rotation, NearEulerPoles)
+{
+  for(float pole : {-pi_2, pi_2})
+    for(float offset : {-1e-3f, -1e-5f, 1e-5f, 1e-3f})
+      for(float yaw : {-1.4f, 0.6f, pi})
+      {
+        const Quaternionf q = Rotation::Euler::fromAngles(0.7f, pole + offset, yaw);
+        const Vector3f angles = Rotation::Euler::getAngles(q);
+        EXPECT_TRUE(Rotation::Euler::fromAngles(angles).toRotationMatrix().isApprox(q.toRotationMatrix(), 2e-6f));
+      }
+}

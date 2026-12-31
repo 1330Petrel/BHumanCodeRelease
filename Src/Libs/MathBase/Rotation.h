@@ -110,39 +110,26 @@ inline Quaternionf Rotation::Euler::fromAngles(const Vector3f& rotation)
 
 inline Vector3f Rotation::Euler::getAngles(const Quaternionf& rot)
 {
-  const Matrix3f mat = rot.normalized().toRotationMatrix();
-  const float m20 = mat(2, 0);
-
-  if(std::abs(m20) < 0.999999f)
-  {
-    const float m00 = mat(0, 0);
-    const float m10 = mat(1, 0);
-    const float m21 = mat(2, 1);
-    const float m22 = mat(2, 2);
-
-    const float y1 = -std::asin(m20);
-    const float y2 = pi - y1;
-    const float cy1 = std::cos(y1);
-    const float cy2 = std::cos(y2);
-    const float x1 = std::atan2(m21 / cy1, m22 / cy1);
-    const float x2 = std::atan2(m21 / cy2, m22 / cy2);
-    const float z1 = std::atan2(m10 / cy1, m00 / cy1);
-    const float z2 = std::atan2(m10 / cy2, m00 / cy2);
-
-    Vector3f v1(x1, y1, z1);
-    Vector3f v2(x2, y2, z2);
-
-    return v1.squaredNorm() < v2.squaredNorm() ? v1 : v2;
-  }
+  Matrix3f mat = rot.normalized().toRotationMatrix();
+  float y1;
+  if(std::abs(mat(2, 0)) < 0.999999f)
+    y1 = -std::asin(mat(2, 0));
   else
   {
-    // With yaw fixed to zero, the second row encodes x - z at +pi/2
-    // and x + z at -pi/2. Rounding can put m20 outside asin's domain.
-    const float x = std::atan2(-mat(1, 2), mat(1, 1));
-    const float y = std::atan2(-m20, std::hypot(mat(0, 0), mat(1, 0)));
-
-    return Vector3f(x, y, 0.f);
+    // Near a pole, cancellation in the small matrix entries can erase yaw.
+    mat = rot.cast<double>().normalized().toRotationMatrix().cast<float>();
+    const float cy = std::hypot(mat(0, 0), mat(1, 0));
+    if(cy <= 1e-6f)
+      return Vector3f(std::atan2(-mat(1, 2), mat(1, 1)), std::copysign(pi_2, -mat(2, 0)), 0.f);
+    y1 = std::atan2(-mat(2, 0), cy);
   }
+
+  const float y2 = pi - y1;
+  const float cy1 = std::cos(y1);
+  const float cy2 = std::cos(y2);
+  const Vector3f v1(std::atan2(mat(2, 1) / cy1, mat(2, 2) / cy1), y1, std::atan2(mat(1, 0) / cy1, mat(0, 0) / cy1));
+  const Vector3f v2(std::atan2(mat(2, 1) / cy2, mat(2, 2) / cy2), y2, std::atan2(mat(1, 0) / cy2, mat(0, 0) / cy2));
+  return v1.squaredNorm() < v2.squaredNorm() ? v1 : v2;
 }
 
 inline float Rotation::Euler::getXAngle(const Quaternionf& rot)

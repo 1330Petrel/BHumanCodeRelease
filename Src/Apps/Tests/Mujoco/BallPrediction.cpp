@@ -19,6 +19,22 @@ namespace
   }
 }
 
+GTEST_TEST(BallPrediction, velocityRequiresAnEarlierMeasurement)
+{
+  FilteredBallPercept percept;
+  FrameInfo frame;
+  frame.time = 11;
+  EXPECT_EQ(previousBallPerceptAge(percept, frame, 700), 0);
+  percept.timeWhenSeen = 12;
+  EXPECT_EQ(previousBallPerceptAge(percept, frame, 700), 0);
+  frame.time = 12;
+  EXPECT_EQ(previousBallPerceptAge(percept, frame, 700), 0);
+  frame.time = 711;
+  EXPECT_EQ(previousBallPerceptAge(percept, frame, 700), 699);
+  frame.time = 712;
+  EXPECT_EQ(previousBallPerceptAge(percept, frame, 700), 0);
+}
+
 GTEST_TEST(BallPrediction, pastPerceptsUseTheCurrentAxes)
 {
   const Matrix2f covariance = Vector2f(100.f, 900.f).asDiagonal();
@@ -43,6 +59,7 @@ GTEST_TEST(BallPrediction, stoppingDoesNotTruncateRobotMotion)
   {
     RollingBallKalmanFilter filter;
     filter.x << 100.f, -50.f, 120.f, 0.f;
+    filter.timeOfLastCollision = 1234;
     predict(filter, seconds, rotation, Vector2f(-70.f, 60.f));
     EXPECT_EQ(filter.lastPosition, Vector2f(100.f, -50.f));
     EXPECT_TRUE(filter.getPosition().isApprox(Vector2f(-20.f, 184.f)));
@@ -53,6 +70,8 @@ GTEST_TEST(BallPrediction, stoppingDoesNotTruncateRobotMotion)
     const auto stationary = filter.toStationaryBallKalmanFilter();
     EXPECT_TRUE(stationary.P == filter.getPositionCovariance());
     EXPECT_EQ(stationary.x, filter.getPosition());
+    EXPECT_EQ(stationary.lastPosition, filter.lastPosition);
+    EXPECT_EQ(stationary.timeOfLastCollision, 1234u);
   }
 }
 
