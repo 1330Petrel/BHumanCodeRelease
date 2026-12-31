@@ -10,21 +10,11 @@
 #include "Communication.h"
 #include "Framework/ThreadFrame.h"
 
-bool DebugSenderBase::terminating = false;
+std::atomic_bool DebugSenderBase::terminating{false};
 
 void ReceiverBase::setPacket(void* p)
 {
-  int writing = 0;
-  if(writing == actual)
-    ++writing;
-  if(writing == reading)
-    if(++writing == actual)
-      ++writing;
-  ASSERT(writing != actual);
-  ASSERT(writing != reading);
-  if(packet[writing])
-    std::free(packet[writing]);
-  packet[writing] = p;
-  actual = writing;
-  thread->trigger();
+  std::free(pending.exchange(p));
+  if(thread)
+    thread->trigger();
 }

@@ -13,7 +13,9 @@
 #include "Platform/Thread.h"
 #include "Streaming/InStreams.h"
 #include "Streaming/OutStreams.h"
+#include <atomic>
 #include <cstdlib>
+#include <memory>
 
 class ThreadFrame;
 
@@ -38,28 +40,20 @@ public:
 
 protected:
   ThreadFrame* thread;   /**< The thread this receiver is associated with. */
-  void* packet[3];           /**< A triple buffer for received packets. */
-  volatile int reading = 0;   /**< Index of packet reserved for reading. */
-  volatile int actual = 0;    /**< Index of packet that is the most actual. */
+  std::atomic<void*> pending{nullptr}; /**< The latest packet that has not been claimed. */
 
 public:
   /**
    * The constructor.
-   * @param thread The thread that should be notified that a packet has arrived.
+   * @param thread The thread to notify on arrival, or nullptr for a polling receiver.
    * @param senderThreadName The name of the sender thread.
    */
   ReceiverBase(ThreadFrame* thread, const std::string& senderThreadName) :
-    senderThreadName(senderThreadName), thread(thread)
-  {
-    for(int i = 0; i < 3; ++i)
-      packet[i] = 0;
-  }
+    senderThreadName(senderThreadName), thread(thread) {}
 
   virtual ~ReceiverBase()
   {
-    for(int i = 0; i < 3; ++i)
-      if(packet[i])
-        std::free(packet[i]);
+    std::free(pending.load());
   }
 
   /**
@@ -74,7 +68,7 @@ public:
    *
    * @return Is there still an unprocessed packet?
    */
-  bool hasPendingPacket() const { return packet[actual] != 0; }
+  bool hasPendingPacket() const { return pending.load() != nullptr; }
 };
 
 /**
@@ -100,14 +94,13 @@ public:
    */
   void receivePacket()
   {
-    reading = actual;
-    if(packet[reading])
+    // Claim the packet before decoding. The sender can only discard unclaimed packets.
+    std::unique_ptr<void, decltype(&std::free)> packet(pending.exchange(nullptr), &std::free);
+    if(packet)
     {
       PacketType& data = *static_cast<PacketType*>(this);
-      InBinaryMemory memory(packet[reading]);
+      InBinaryMemory memory(packet.get());
       memory >> data;
-      std::free(packet[reading]);
-      packet[reading] = 0;
     }
   }
 };
@@ -151,6 +144,10 @@ public:
 private:
   Receiver<PacketType>* receiver; /**< The recipient of the packets. */
 
+protected:
+  explicit Sender(const std::string& receiverThreadName) :
+    receiverThreadName(receiverThreadName), receiver(nullptr) {}
+
 public:
   /**
    * The constructor.
@@ -168,7 +165,7 @@ public:
   void send()
   {
     // Dummy Sender does not send anything
-    if(receiverThreadName == Communication::dummy)
+    if(!receiver || receiverThreadName == Communication::dummy)
       return;
     const PacketType& data = *static_cast<const PacketType*>(this);
     OutBinaryMemory stream(16384);
@@ -184,7 +181,7 @@ public:
    */
   bool requestedNew() const
   {
-    return (!receiver->hasPendingPacket());
+    return !receiver || !receiver->hasPendingPacket();
   }
 
   /**
@@ -207,7 +204,7 @@ public:
 class DebugSenderBase
 {
 protected:
-  static bool terminating; /**< Is the current thread terminating? */
+  static std::atomic_bool terminating; /**< Is the current thread terminating? */
 
   friend class RoboCupCtrl; /**< RoboCupCtrl will set this flag. */
   friend class Controller; /**< (Python)Controller will set this flag. */
@@ -223,6 +220,9 @@ template<typename PacketType>
 class DebugSender : public Sender<PacketType>, private DebugSenderBase
 {
 public:
+  /** The console attaches its receiver before the debug thread starts. */
+  explicit DebugSender(const std::string& receiverThreadName) : Sender<PacketType>(receiverThreadName) {}
+
   /**
    * The constructor.
    * @param receiver The receiver that is attached to this sender.

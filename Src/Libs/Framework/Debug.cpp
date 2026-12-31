@@ -16,16 +16,12 @@
 #include "../../Representations/Infrastructure/CameraInfo.h"
 #include "../../Representations/MotionControl/HeadMotionRequest.h"
 
-#ifndef TARGET_ROBOT
-static DebugReceiver<MessageQueue>* dummy = nullptr;
-#endif
-
 Debug::Debug(const Settings& settings, const std::string& robotName, const Configuration& config) :
 #ifdef TARGET_ROBOT
   ThreadFrame(settings, robotName, nullptr, nullptr), // Initializes the MessageQueues used from the DebugHandler.
   debugHandler(*debugReceiver, *debugSender, MAX_PACKAGE_SEND_SIZE, 0),
 #else
-  ThreadFrame(settings, robotName, new DebugReceiver<MessageQueue>(this, "LocalConsole"), new DebugSender<MessageQueue>(*dummy, "LocaleConsole")),
+  ThreadFrame(settings, robotName, new DebugReceiver<MessageQueue>(this, "LocalConsole"), new DebugSender<MessageQueue>("LocalConsole")),
 #endif
   config(config)
 {
