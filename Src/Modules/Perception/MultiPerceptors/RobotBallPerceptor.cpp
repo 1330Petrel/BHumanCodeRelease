@@ -6,9 +6,10 @@
 #include "RobotBallPerceptor.h"
 #include "Debugging/DebugDrawings.h"
 #include "Framework/Settings.h"
-#include "ImageProcessing/ColorModelConversions.h"
 #include "Platform/File.h"
+#include "Platform/SystemCall.h"
 #include "Tools/Math/Projection.h"
+#include "Tools/Math/Transformation.h"
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -17,13 +18,25 @@
 #include <string>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 
 MAKE_MODULE(RobotBallPerceptor);
 
 Image<PixelTypes::GrayscaledPixel> greyScaledBoundingBox(1000, 1000);
 
-RobotBallPerceptor::RobotBallPerceptor()
+RobotBallPerceptor::RobotBallPerceptor() :
+  layout{theCameraInfo.width, theCameraInfo.height}
 {
+  if(!layout.supported())
+  {
+    PerceptorDiagnostics::fail("unsupported camera dimensions");
+    return;
+  }
+  if(SystemCall::getMode() == SystemCall::logFileReplay)
+    ballPixelRadiusFactor = PerceptorDiagnostics::replayRadiusFactor(ballPixelRadiusFactor);
+  if(const char* path = std::getenv("BHUMAN_REPLAY_CANDIDATES"))
+    diagnostics.emplace(path);
+
   // Allocate 'Network'
   model = std::make_unique<NeuralNetworkONNX::Model>(std::string(File::getBHDir())
                                                      + "/Config/NeuralNets/RobotBallPerceptor/ball_robot_"
@@ -35,8 +48,10 @@ RobotBallPerceptor::RobotBallPerceptor()
   settings.useCoreML = true;
   compiled.compile(*model, settings);
 
-  // Set the input size (it's squared)
-  networkInputSize = compiled.input(0).dims(1);
+  modelReady = compiled.numOfInputs() == 1 && compiled.numOfOutputs() == 1 &&
+               layout.accepts(compiled.input(0), compiled.output(0));
+  if(!modelReady)
+    PerceptorDiagnostics::fail("unexpected detector tensor shape or capacity");
 }
 
 void RobotBallPerceptor::update(BallPercept& theBallPercept)
@@ -45,9 +60,8 @@ void RobotBallPerceptor::update(BallPercept& theBallPercept)
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:ballEstimations", "drawingOnImage");
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:field", "drawingOnImage");
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:box", "drawingOnImage");
-  if(theCameraMatrix.isValid)
+  if(theCameraMatrix.isValid && processFrameOnce())
   {
-    processFrameOnce();
     theBallPercept = cachedBallPercept;
   }
   else
@@ -62,60 +76,13 @@ void RobotBallPerceptor::update(RobotPercept& theRobotPercept)
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:ballEstimations", "drawingOnImage");
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:field", "drawingOnImage");
   DECLARE_DEBUG_DRAWING("module:RobotBallPerceptor:box", "drawingOnImage");
-  if(theCameraMatrix.isValid)
+  if(theCameraMatrix.isValid && processFrameOnce())
   {
-    processFrameOnce();
     theRobotPercept = cachedRobotPercept;
   }
   else
   {
     theRobotPercept.robots.clear();
-  }
-}
-
-void RobotBallPerceptor::preProcess()
-{
-  auto input = compiled.input(0);
-
-  float* dest = input.data();
-  const uint64_t nwHeight = input.dims(1);
-  const uint64_t nwWidth  = input.dims(2);
-  const uint64_t channels = input.dims(0);
-  const uint32_t cameraWidth = theCameraImage.width;
-  const uint32_t cameraHeight = theCameraImage.height;
-
-  ASSERT(nwHeight == static_cast<uint64_t>(theCameraInfo.width));
-  ASSERT(nwWidth == static_cast<uint64_t>(theCameraInfo.width));
-
-  // Set all pixels to 114
-  // TODO: We could save some computation by just greying out the lower part of the image
-  for(uint32_t i = 0; i < nwHeight * nwWidth * channels; ++i)
-    dest[i] = 114.f;
-
-  // For Conversion from YUYV to RGB
-  uint8_t R0;
-  uint8_t G0;
-  uint8_t B0;
-  uint8_t R1;
-  uint8_t G1;
-  uint8_t B1;
-  for(uint32_t y = 0; y < cameraHeight; y++)
-  {
-    const PixelTypes::YUYVPixel* src = theCameraImage[y];
-    for(uint32_t x = 0; x < cameraWidth * 2; x += 2)
-    {
-      ColorModelConversions::fromYUYVToRGB(src->y0, src->u, src->y1, src->v, R0, G0, B0, R1, G1, B1);
-
-      dest[0 * nwHeight * nwWidth + y * nwWidth + x]     = static_cast<float>(B0);
-      dest[1 * nwHeight * nwWidth + y * nwWidth + x]     = static_cast<float>(G0);
-      dest[2 * nwHeight * nwWidth + y * nwWidth + x]     = static_cast<float>(R0);
-
-      dest[0 * nwHeight * nwWidth + y * nwWidth + x + 1] = static_cast<float>(B1);
-      dest[1 * nwHeight * nwWidth + y * nwWidth + x + 1] = static_cast<float>(G1);
-      dest[2 * nwHeight * nwWidth + y * nwWidth + x + 1] = static_cast<float>(R1);
-
-      src++;
-    }
   }
 }
 
@@ -286,20 +253,28 @@ void RobotBallPerceptor::filterPredictions()
   }
 }
 
-void RobotBallPerceptor::processFrameOnce()
+bool RobotBallPerceptor::processFrameOnce()
 {
+  if(!modelReady)
+    return false;
+  if(!layout.matches(theCameraInfo.width, theCameraInfo.height, theCameraImage.width, theCameraImage.height))
+    return PerceptorDiagnostics::fail("camera dimensions changed or inconsistent YUYV image");
   if(lastProcessedTimestamp == theCameraImage.timestamp)
-  {
-    return;
-  }
+    return true;
 
-  lastProcessedTimestamp = theCameraImage.timestamp;
-
+  if(diagnostics)
+    diagnostics->begin();
   usefulPredicts.clear();
-
-  STOPWATCH("module:RobotBallPerceptor:preProcess") preProcess();
+  STOPWATCH("module:RobotBallPerceptor:preProcess")
+    if(!layout.pack(theCameraImage, compiled.input(0)))
+      return PerceptorDiagnostics::fail("incompatible camera input buffer");
   STOPWATCH("module:RobotBallPerceptor:apply") compiled.apply();
+  if(diagnostics)
+    diagnostics->capture(compiled.input(0), compiled.output(0));
+
   STOPWATCH("module:RobotBallPerceptor:extractPredictions") extractPredictions(boxConfidenceThreshold, iouThreshold);
+  if(diagnostics && !diagnostics->write(theCameraImage.timestamp, usefulPredicts))
+    return false;
 
   COMPLEX_DRAWING("module:RobotBallPerceptor:box")
   {
@@ -319,6 +294,8 @@ void RobotBallPerceptor::processFrameOnce()
   STOPWATCH("module:RobotBallPerceptor:filterPredictions") filterPredictions();
   STOPWATCH("module:RobotBallPerceptor:writeBallPercept") writeBallPercept(cachedBallPercept);
   STOPWATCH("module:RobotBallPerceptor:writeRobotPercept") writeRobotPercept(cachedRobotPercept);
+  lastProcessedTimestamp = theCameraImage.timestamp;
+  return true;
 }
 
 void RobotBallPerceptor::writeBallPercept(BallPercept& theBallPercept)

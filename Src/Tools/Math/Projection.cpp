@@ -94,37 +94,16 @@ void Projection::computeFieldOfViewInFieldCoordinates(const RobotPose& robotPose
 
 Geometry::Line Projection::calculateHorizon(const CameraMatrix& cameraMatrix, const CameraInfo& cameraInfo)
 {
-  const RowVector3f bottomRow = cameraMatrix.rotation.bottomRows(1);
-  const float r31 = bottomRow.x();
-  const float r32 = bottomRow.y();
-  const float r33 = bottomRow.z() == 0 ? 0.00001f : bottomRow.z();
-
-  const float v1 = cameraInfo.focalLength;
-  const float v2 = cameraInfo.opticalCenter.x();
-  const float v3 = cameraInfo.opticalCenter.y();
-  float x1 = 0;
-  float x2 = static_cast<float>(cameraInfo.width - 1);
-  float y1 = (v3 * r33 + r31 * v1 + r32 * v2) / r33;
-  float y2 = (v3 * r33 + r31 * v1 - r32 * v2) / r33;
-
-  // Mirror the ends of the horizon, if camera is rotated to the left
-  if((cameraMatrix.rotation * Vector3f(0, 0, 1)).z() < 0)
-  {
-    float t = x1;
-    x1 = x2;
-    x2 = t;
-    t = y1;
-    y1 = y2;
-    y2 = t;
-  }
-
-  Geometry::Line horizon;
-  horizon.base.x() = (x1 + x2) / 2.f;
-  horizon.base.y() = (y1 + y2) / 2.f;
-  horizon.direction.x() = x2 - x1;
-  horizon.direction.y() = y2 - y1;
-  horizon.normalizeDirection();
-  return horizon;
+  // The ray (1, (cx-u)/fx, (cy-v)/fy) is horizontal when its world Z is zero.
+  const RowVector3f up = cameraMatrix.rotation.row(2);
+  const float fx = cameraInfo.focalLength, fy = cameraInfo.focalLengthHeight;
+  const Vector2f normal(up.y() * fy, up.z() * fx);
+  const float length = normal.norm();
+  if(length == 0.f) // Looking straight up or down: no finite horizon.
+    return Geometry::Line(cameraInfo.opticalCenter, Vector2f::Zero());
+  const Vector2f unit = normal / length;
+  const Vector2f base = cameraInfo.opticalCenter + unit * (up.x() * fx * fy / length);
+  return Geometry::Line(base, Vector2f(unit.y(), -unit.x()));
 }
 
 bool Projection::calculateBallInImage(const Vector2f& ballOffset, const CameraMatrix& cameraMatrix,
@@ -201,8 +180,7 @@ bool Projection::calculatePointByAngles(const Vector2f& angles, const CameraMatr
   const Vector3f vectorToPoint(cameraMatrix.rotation.inverse() * vectorToPointWorld);
   if(vectorToPoint.x() <= 0)
     return false;
-  const float scale = cameraInfo.focalLength / vectorToPoint.x();
-  point.x() = cameraInfo.opticalCenter.x() - vectorToPoint.y() * scale;
-  point.y() = cameraInfo.opticalCenter.y() - vectorToPoint.z() * scale;
+  point.x() = cameraInfo.opticalCenter.x() - vectorToPoint.y() * (cameraInfo.focalLength / vectorToPoint.x());
+  point.y() = cameraInfo.opticalCenter.y() - vectorToPoint.z() * (cameraInfo.focalLengthHeight / vectorToPoint.x());
   return true;
 }

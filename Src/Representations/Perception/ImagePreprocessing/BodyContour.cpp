@@ -40,7 +40,7 @@ void BodyContour::clipLeft(int& x, int y) const
     {
       if(i->xAt(y, xIntersection) && xIntersection > x)
         x = xIntersection;
-      else if(i->p2.y() <= y && i->p2.x() > x) // below a segment, clip anyway
+      else if(i->p1.y() <= y && i->p2.x() > x) // below the entire segment
         x = i->p2.x();
     }
 }
@@ -53,7 +53,7 @@ void BodyContour::clipRight(int& x, int y) const
     {
       if(i->xAt(y, xIntersection) && xIntersection < x)
         x = xIntersection;
-      else if(i->p1.y() <= y && i->p1.x() < x) // below a segment, clip anyway
+      else if(i->p2.y() <= y && i->p1.x() < x) // below the entire segment
         x = i->p1.x();
     }
 }
@@ -136,30 +136,16 @@ int BodyContour::getMaxY() const
 
   for(const Line& line : lines)
   {
-    if(line.p1.y() >= 0 && line.p1.x() >= 0 && line.p1.x() < cameraResolution.x() && line.p1.y() < y)
+    if(line.p1.x() >= 0 && line.p1.x() < cameraResolution.x() && line.p1.y() < y)
       y = line.p1.y();
-    if(line.p2.y() >= 0 && line.p2.x() >= 0 && line.p2.x() < cameraResolution.x() && line.p2.y() < y)
+    if(line.p2.x() >= 0 && line.p2.x() < cameraResolution.x() && line.p2.y() < y)
       y = line.p2.y();
   }
-  return y;
+  return std::max(0, y);
 }
 
 bool BodyContour::isValidPoint(const Vector2i& point) const
 {
-  Vector2i copy(point);
-  clipBottom(copy.x(), copy.y());
-  if(point.y() != copy.y())
-    return false;
-
-  clipLeft(copy.x(), copy.y());
-  if(point.x() > copy.x())
-    return false;
-  if(point.x() < copy.x())
-    return true;
-
-  clipRight(copy.x(), copy.y());
-  if(point.x() < copy.x())
-    return false;
-
-  return true;
+  // Horizontal scan limits do not determine point visibility.
+  return getBottom(point.x(), point.y()) == point.y();
 }

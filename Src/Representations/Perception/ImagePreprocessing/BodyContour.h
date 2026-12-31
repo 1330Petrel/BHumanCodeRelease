@@ -9,6 +9,7 @@
 
 #include "Math/Eigen.h"
 #include "Streaming/AutoStreamable.h"
+#include <cmath>
 
 /**
  * @struct BodyContour
@@ -30,6 +31,12 @@ STREAMABLE(BodyContour,
      */
     Line(const Vector2i& p1, const Vector2i& p2);
 
+    // Widen before subtracting. Preserve the original truncation of the offset.
+    static int interpolate(int a, int b, int start, int end, int value)
+    {
+      return static_cast<int>(a + std::trunc((double(b) - a) * (double(value) - start) / (double(end) - start)));
+    }
+
     /**
      * The method determines the x coordinate of the line for a certain y coordinate
      * if there is any.
@@ -41,7 +48,7 @@ STREAMABLE(BodyContour,
     {
       if((p1.y() <= y && p2.y() > y) || (p1.y() > y && p2.y() <= y))
       {
-        x = p1.x() + (p2.x() - p1.x()) * (y - p1.y()) / (p2.y() - p1.y());
+        x = interpolate(p1.x(), p2.x(), p1.y(), p2.y(), y);
         return true;
       }
       else
@@ -59,7 +66,7 @@ STREAMABLE(BodyContour,
     {
       if(p1.x() <= x && p2.x() > x)
       {
-        y = p1.y() + (p2.y() - p1.y()) * (x - p1.x()) / (p2.x() - p1.x());
+        y = interpolate(p1.y(), p2.y(), p1.x(), p2.x(), x);
         return true;
       }
       else

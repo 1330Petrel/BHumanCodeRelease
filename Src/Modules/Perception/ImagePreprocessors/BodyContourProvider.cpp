@@ -7,6 +7,7 @@
 
 #include "BodyContourProvider.h"
 #include "Debugging/DebugDrawings3D.h"
+#include <limits>
 
 void BodyContourProvider::update(BodyContour& bodyContour)
 {
@@ -31,58 +32,70 @@ void BodyContourProvider::update(BodyContour& bodyContour)
 void BodyContourProvider::add(const Pose3f& origin, const std::vector<Vector3f>& c, float sign,
                               BodyContour& bodyContour) const
 {
-  if(c.empty())
-    return;
-
-  Vector2i q1,
-           q2;
-  Vector3f p1;
-  bool valid1;
-  bool isBegin = true;
-
-  for(unsigned i = 0; i < c.size(); ++i)
+  Vector3f previous, previousCamera;
+  bool start = true;
+  for(const auto& vertex : c)
   {
-    if(c[i].x() == 10000)
+    if(vertex.x() == 10000)
     {
-      isBegin = true;
+      start = true;
       continue;
     }
 
-    Vector3f p2 = origin * Vector3f(c[i].x(), c[i].y() * sign, c[i].z());
-    bool valid2 = calculatePointInImage(p2, q2);
-
-    if(isBegin)
-      isBegin = false;
-    else
+    const Vector3f point = origin * Vector3f(vertex.x(), vertex.y() * sign, vertex.z());
+    const Vector3f cameraPoint = robotCameraMatrixInverted * point;
+    if(!start)
     {
-      if(valid1 && valid2 &&
-         (q1.y() < theCameraInfo.height || q2.y() < theCameraInfo.height) &&
-         (q1.x() >= 0 || q2.x() >= 0) &&
-         (q1.x() < theCameraInfo.width || q2.x() < theCameraInfo.width))
-        bodyContour.lines.push_back(BodyContour::Line(q1, q2));
-
+      addSegment(bodyContour, theCameraInfo, previousCamera, cameraPoint);
       COMPLEX_DRAWING3D("module:BodyContourProvider:contour")
-        LINE3D("module:BodyContourProvider:contour", p1.x(), p1.y(), p1.z(), p2.x(), p2.y(), p2.z(), 1, ColorRGBA(255, 0, 0));
+        LINE3D("module:BodyContourProvider:contour", previous.x(), previous.y(), previous.z(), point.x(), point.y(), point.z(), 1, ColorRGBA(255, 0, 0));
     }
-
-    p1 = p2;
-    q1 = q2;
-    valid1 = valid2;
+    previous = point;
+    previousCamera = cameraPoint;
+    start = false;
   }
 }
 
-bool BodyContourProvider::calculatePointInImage(const Vector3f& pointInWorld, Vector2i& pointInImage) const
+void BodyContourProvider::addSegment(BodyContour& contour, const CameraInfo& camera, Vector3f a, Vector3f b)
 {
-  Vector3f pointInCamera(robotCameraMatrixInverted * pointInWorld);
-  if(pointInCamera.x() > 1.0f)
+  constexpr float nearPlane = 1.f; // mm, along camera X
+  if(a.x() > b.x())
+    std::swap(a, b);
+  if(b.x() <= nearPlane)
+    return;
+  if(a.x() < nearPlane)
   {
-    pointInCamera /= pointInCamera.x();
-    pointInImage = (theCameraInfo.opticalCenter - pointInCamera.tail<2>().cwiseProduct(Vector2f(theCameraInfo.focalLength, theCameraInfo.focalLengthHeight))).cast<int>();
-    return (pointInImage.x() >= 0 || pointInImage.x() < theCameraInfo.height)
-           && (pointInImage.x() < theCameraInfo.height || pointInImage.x() >= 0);
+    a += (b - a) * ((nearPlane - a.x()) / (b.x() - a.x()));
+    a.x() = nearPlane;
   }
-  else
-    return false;
+
+  const auto project = [&](const Vector3f& p) -> Vector2d
+  {
+    return camera.opticalCenter.cast<double>() - p.tail<2>().cast<double>().cwiseProduct(
+             Vector2d(camera.focalLength, camera.focalLengthHeight)) / p.x();
+  };
+  Vector2d left = project(a), right = project(b);
+  if(!left.allFinite() || !right.allFinite())
+    return;
+  if(left.x() > right.x())
+    std::swap(left, right);
+  if(right.x() < 0 || left.x() >= camera.width)
+    return;
+
+  // yAt uses [left, right). Keep the last column and negative heights:
+  // an edge above the image still obscures the entire column below it.
+  const auto yAt = [&](double x)
+  {
+    return std::lerp(left.y(), right.y(), (x - left.x()) / (right.x() - left.x()));
+  };
+  if(left.x() < 0)
+    left = Vector2d(0, yAt(0));
+  if(right.x() > camera.width)
+    right = Vector2d(camera.width, yAt(camera.width));
+  if(std::min(left.y(), right.y()) >= camera.height ||
+     std::max(std::abs(left.y()), std::abs(right.y())) > std::numeric_limits<int>::max())
+    return;
+  contour.lines.emplace_back(left.cast<int>(), right.cast<int>());
 }
 
 MAKE_MODULE(BodyContourProvider);

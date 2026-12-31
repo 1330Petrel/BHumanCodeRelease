@@ -37,23 +37,17 @@ MODULE(BodyContourProvider,
  */
 class BodyContourProvider: public BodyContourProviderBase
 {
+public:
+  /** Project one segment in camera coordinates, preserving the visible part across the near plane. */
+  static void addSegment(BodyContour& contour, const CameraInfo& camera, Vector3f a, Vector3f b);
+
 private:
   Pose3f robotCameraMatrixInverted; /**< The inverse of the current robotCameraMatrix. */
 
   void update(BodyContour& bodyContour) override;
 
   /**
-   * The method projects a point in world coordinates into the image using the precomputed
-   * inverse of the robot camera matrix.
-   *
-   * @param pointInWorld The point to be projected into the image in robot relative coordinates.
-   * @param pointInImage Guess what?!
-   * @return Whether the point lies in front of the image plane.
-   */
-  bool calculatePointInImage(const Vector3f& pointInWorld, Vector2i& pointInImage) const;
-
-  /**
-   * The method add a 3-D contour to the 2-D image contour.
+   * Add a 3-D contour to the 2-D image contour.
    * @param origin The origin the 3-D coordinates will be interpreted relatively to.
    * @param c The 3-D contour. Entries with an x coordinate of 10000 interrupt the
    *          contour and the next point starts a new one.

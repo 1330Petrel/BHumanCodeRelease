@@ -4,6 +4,9 @@
 #pragma once
 
 #include "Framework/Module.h"
+#include "Math/Geometry.h"
+#include "PerceptorDiagnostics.h"
+#include "PerceptorInput.h"
 
 #include "Representations/Infrastructure/CameraImage.h"
 #include "Representations/Infrastructure/CameraInfo.h"
@@ -25,6 +28,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <algorithm>
 
@@ -80,14 +84,15 @@ private:
   std::unique_ptr<NeuralNetworkONNX::Model> model;
   NeuralNetworkONNX::CompiledNN compiled;
 
-  // TODO: Remove this
-  uint32_t networkInputSize = 0;
+  const PerceptorInput layout;
+  bool modelReady = false;
+  std::optional<PerceptorDiagnostics> diagnostics;
 
   /** Predictions that are good, i.e have not been filtered out */
   std::vector<Prediction> usefulPredicts;
 
-  /** The last time image processing ran */
-  unsigned int lastProcessedTimestamp = 0;
+  /** Both representations share the last successfully processed exposure. */
+  std::optional<unsigned> lastProcessedTimestamp;
 
   /** Cached percepts, which are populated at once */
   BallPercept cachedBallPercept;
@@ -104,12 +109,6 @@ private:
    * @param theRobotPercept The representation updated.
    */
   void update(RobotPercept& theRobotPercept);
-
-  /**
-   * Converts the image from YUYV to RGB and
-   * puts it into the top left corner of the network's input.
-   */
-  void preProcess();
 
   /**
    * Perform post processing on the network output and extract relevant bounding
@@ -129,7 +128,7 @@ private:
   /**
    * Processes the entire frame at most once per time stamp
    */
-  void processFrameOnce();
+  bool processFrameOnce();
 
   /**
    * Populates the given Representation. It does what update() would usually do.
