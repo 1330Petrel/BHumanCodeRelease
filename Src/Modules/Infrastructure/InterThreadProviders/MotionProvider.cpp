@@ -9,6 +9,8 @@
  */
 
 #include "MotionProvider.h"
+#include "Platform/SystemCall.h"
+#include "Tools/Motion/ExposureHistory.h"
 #include <algorithm>
 
 MAKE_MODULE(MotionProvider);
@@ -20,6 +22,8 @@ void MotionProvider::update(JointAngles& jointAngles)
     motionData = nullptr;
     return;
   }
+  if(SystemCall::getMode() == SystemCall::simulatedRobot)
+    motionData = ExposureHistory::select(theSensorDataHistory, theFrameInfo.time).data;
   else
   {
     const auto frame = std::lower_bound(theSensorDataHistory.sensorData.begin(), theSensorDataHistory.sensorData.end(), theFrameInfo.time,

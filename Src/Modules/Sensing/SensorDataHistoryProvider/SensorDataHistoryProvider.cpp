@@ -5,7 +5,7 @@
  */
 
 #include "SensorDataHistoryProvider.h"
-#include "Framework/Settings.h"
+#include "Platform/SystemCall.h"
 
 MAKE_MODULE(SensorDataHistoryProvider);
 
@@ -24,10 +24,10 @@ void SensorDataHistoryProvider::update(SensorDataHistory& theSensorDataHistory)
   motionData.push_front(data);
 
   theSensorDataHistory.sensorData.clear();
-  if(motionData.full())
+  if(motionData.full() || SystemCall::getMode() == SystemCall::simulatedRobot)
   {
-    for(std::size_t i = motionData.capacity() - 1; i < motionData.capacity(); i--)
-      theSensorDataHistory.sensorData.push_back(motionData[i]);
+    for(std::size_t i = motionData.size(); i > 0; --i)
+      theSensorDataHistory.sensorData.push_back(motionData[i - 1]);
   }
   else
     theSensorDataHistory.sensorData.push_back(data);

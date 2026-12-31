@@ -20,6 +20,9 @@ function(add_mujoco_app target app)
 endfunction()
 
 add_mujoco_app(MujocoReplay MujocoReplay)
+if(UNIX)
+  add_mujoco_app(MujocoK1 MujocoK1)
+endif()
 
 if(MUJOCO_REPLAY_OBSERVER)
   # Only the alternate entry point registers callbacks. Both use the same module objects.
