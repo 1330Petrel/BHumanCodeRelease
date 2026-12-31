@@ -23,7 +23,9 @@ MODULE(RobotHealthProvider,
   PROVIDES(RobotHealth),
   LOADS_PARAMETERS(
   {,
-    (char) batteryLow, /**< The voltage below which the robot gives low battery warnings. */
+    (char) batteryLow, /**< The battery level (in %) below which the robot gives low battery warnings. */
+    (char) batteryCritical, /**< The battery level (in %) below which the warnings say "critical" and are repeated twice as often. */
+    (unsigned) timeBetweenBatteryWarnings, /**< The time between two low battery warnings (in ms). */
     (int) cpuHeat,
     (unsigned) timeBetweenHeatScreams,
     (bool) enableName, /**< The robots mentions its name when complaining, if true */
@@ -39,9 +41,8 @@ class RobotHealthProvider : public RobotHealthProviderBase
   RingBufferWithSum<unsigned, 30> timeBuffer; /**< Buffered timestamps of previous executions */
   unsigned lastExecutionTime = 0;
   unsigned lastRelaxedHealthComputation = 0;
-  unsigned startBatteryLow = 0; /**< Last time the battery state was not low. */
-  float lastBatteryLevel = 1.f;
-  bool batteryVoltageFalling = false;
+  unsigned lastBatteryWarning = 0; /**< When was the last low battery warning given? */
+  int batteryLevelAtLastWarning = 0; /**< The battery level (in %) at the last warning (0 = no warning given). */
   unsigned highTemperatureSince = 0;
   unsigned highCPUTemperatureSince = 0;
   unsigned lastMotionFrameDropTimestamp = 0;

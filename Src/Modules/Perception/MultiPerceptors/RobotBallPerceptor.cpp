@@ -4,10 +4,14 @@
  */
 
 #include "RobotBallPerceptor.h"
+#include "Tools/Debugging/K1VisionDetectionTrace.h"
+#include "Tools/Debugging/Mark2Capture.h"
+#include "Tools/Debugging/Mark2CaptureGraph.h"
 #include "Debugging/DebugDrawings.h"
 #include "Framework/Settings.h"
 #include "ImageProcessing/ColorModelConversions.h"
 #include "Platform/File.h"
+#include "Platform/SystemCall.h"
 #include "Tools/Math/Projection.h"
 #include <algorithm>
 #include <cstdint>
@@ -17,6 +21,9 @@
 #include <string>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <chrono>
 
 MAKE_MODULE(RobotBallPerceptor);
 
@@ -24,15 +31,29 @@ Image<PixelTypes::GrayscaledPixel> greyScaledBoundingBox(1000, 1000);
 
 RobotBallPerceptor::RobotBallPerceptor()
 {
+  if(SystemCall::getMode() == SystemCall::logFileReplay)
+  {
+    if(const char* value = std::getenv("BHUMAN_REPLAY_BALL_RADIUS_FACTOR"))
+    {
+      char* end = nullptr;
+      const float factor = std::strtof(value, &end);
+      if(end != value && *end == '\0' && std::isfinite(factor) && factor >= 0.f)
+        ballPixelRadiusFactor = factor;
+    }
+  }
+
   // Allocate 'Network'
   model = std::make_unique<NeuralNetworkONNX::Model>(std::string(File::getBHDir())
                                                      + "/Config/NeuralNets/RobotBallPerceptor/ball_robot_"
                                                      + std::to_string(theCameraInfo.width)
                                                      + ".onnx");
   NeuralNetworkONNX::CompilationSettings settings;
-  settings.useTensorRT = true;
+  const bool visionOnly = K1VisionDetectionTrace::enabled;
+  settings.useTensorRT = !visionOnly;
   settings.fp16 = true;
-  settings.useCoreML = true;
+  settings.useCoreML = !visionOnly;
+  if(visionOnly)
+    settings.numOfThreads = 2;
   compiled.compile(*model, settings);
 
   // Set the input size (it's squared)
@@ -295,11 +316,82 @@ void RobotBallPerceptor::processFrameOnce()
 
   lastProcessedTimestamp = theCameraImage.timestamp;
 
+  const auto replayStart = std::chrono::steady_clock::now();
   usefulPredicts.clear();
 
+  const bool trace = Mark2CaptureGraph::currentFrame != 0;
+  if(trace)
+    Mark2CaptureGraph::detector.startedNs = Mark2Capture::monotonicNs();
+  auto* detection = K1VisionDetectionTrace::enabled ? &K1VisionDetectionTrace::frame : nullptr;
+  if(detection)
+  {
+    detection->timestamp = theCameraImage.timestamp;
+    detection->geometryPostprocessEnd = 0;
+    detection->preprocessStart = Mark2Capture::monotonicNs();
+  }
   STOPWATCH("module:RobotBallPerceptor:preProcess") preProcess();
+  if(detection)
+    detection->inferenceStart = Mark2Capture::monotonicNs();
   STOPWATCH("module:RobotBallPerceptor:apply") compiled.apply();
+  if(detection)
+    detection->inferenceEnd = Mark2Capture::monotonicNs();
+  // FNV-1a over the exact float buffers permits deterministic replay checks.
+  const auto replayHash = [](const float* values, size_t count)
+  {
+    uint64_t hash = 14695981039346656037ull;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(values);
+    for(size_t i = 0; i < count * sizeof(float); ++i)
+      hash = (hash ^ bytes[i]) * 1099511628211ull;
+    return hash;
+  };
+  uint64_t inputHash = 0, rawOutputHash = 0;
+  if(std::getenv("BHUMAN_REPLAY_CANDIDATES"))
+  {
+    auto input = compiled.input(0);
+    auto raw = compiled.output(0);
+    inputHash = replayHash(input.data(), input.dims(0) * input.dims(1) * input.dims(2));
+    rawOutputHash = replayHash(raw.data(), raw.dims(0) * raw.dims(1));
+  }
+
   STOPWATCH("module:RobotBallPerceptor:extractPredictions") extractPredictions(boxConfidenceThreshold, iouThreshold);
+  if(detection)
+  {
+    detection->decodeNmsEnd = Mark2Capture::monotonicNs();
+    detection->confidenceThreshold = boxConfidenceThreshold;
+    detection->iouThreshold = iouThreshold;
+    detection->candidates.clear();
+    for(const Prediction& prediction : usefulPredicts)
+      detection->candidates.push_back({static_cast<int>(prediction.type), prediction.probability,
+      {
+        prediction.topLeft.x(), prediction.topLeft.y(),
+        prediction.bottomRight.x(), prediction.bottomRight.y()
+      }});
+  }
+  if(trace)
+    Mark2CaptureGraph::detector.ballCandidates = std::count_if(usefulPredicts.begin(), usefulPredicts.end(),
+    [](const Prediction& pred) {return pred.type == ball;});
+
+  // Optional replay evidence, before size/body/field gates. Disabled in normal runs.
+  if(const char* replayOutput = std::getenv("BHUMAN_REPLAY_CANDIDATES"))
+  {
+    std::ofstream out(replayOutput, std::ios::app);
+    out << "{\"timestamp_ms\":" << theCameraImage.timestamp
+        << ",\"latency_ms\":" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - replayStart).count()
+        << ",\"input_tensor_fnv1a64\":\"" << inputHash << "\""
+        << ",\"raw_output_fnv1a64\":\"" << rawOutputHash << "\""
+        << ",\"candidates\":[";
+    bool first = true;
+    for(const Prediction& prediction : usefulPredicts)
+    {
+      if(!first) out << ",";
+      first = false;
+      out << "{\"class_id\":" << static_cast<int>(prediction.type)
+          << ",\"confidence\":" << prediction.probability
+          << ",\"bbox\":[" << prediction.topLeft.x() << "," << prediction.topLeft.y()
+          << "," << prediction.bottomRight.x() << "," << prediction.bottomRight.y() << "]}";
+    }
+    out << "]}\n";
+  }
 
   COMPLEX_DRAWING("module:RobotBallPerceptor:box")
   {
@@ -316,9 +408,15 @@ void RobotBallPerceptor::processFrameOnce()
     }
   }
 
+  if(detection)
+    detection->geometryPostprocessStart = Mark2Capture::monotonicNs();
   STOPWATCH("module:RobotBallPerceptor:filterPredictions") filterPredictions();
   STOPWATCH("module:RobotBallPerceptor:writeBallPercept") writeBallPercept(cachedBallPercept);
   STOPWATCH("module:RobotBallPerceptor:writeRobotPercept") writeRobotPercept(cachedRobotPercept);
+  if(detection)
+    detection->geometryPostprocessEnd = Mark2Capture::monotonicNs();
+  if(trace)
+    Mark2CaptureGraph::detector.finishedNs = Mark2Capture::monotonicNs();
 }
 
 void RobotBallPerceptor::writeBallPercept(BallPercept& theBallPercept)

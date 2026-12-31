@@ -1,0 +1,11 @@
+# Run the standard K1 vision and motion graph on rendered camera pixels.
+call Robot
+ci 30
+
+# Leave SelfLocator's truth representation empty, including in simulation.
+for Cognition mr GroundTruthRobotPose default
+
+dr simulation:visionTrace
+
+# Check contact and let the resulting roll continue for the prediction trace.
+test situation 1 30 robotTouch robot5 & ballInZone -6000 -4000 -600 4000 q

@@ -17,8 +17,12 @@
  */
 class Perception : public BHExecutionUnit
 {
+  std::uint64_t lastTraceFrame = 0;
+
 public:
   bool beforeFrame() override;
   void beforeModules() override;
+  void afterModules() override;
+  std::uint64_t outgoingFrameTag() const override;
   bool afterFrame() override;
 };

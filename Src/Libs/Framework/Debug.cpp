@@ -20,10 +20,9 @@
 static DebugReceiver<MessageQueue>* dummy = nullptr;
 #endif
 
-Debug::Debug(const Settings& settings, const std::string& robotName, const Configuration& config) :
+Debug::Debug(const Settings& settings, const std::string& robotName, const Configuration& config, [[maybe_unused]] bool network) :
 #ifdef TARGET_ROBOT
   ThreadFrame(settings, robotName, nullptr, nullptr), // Initializes the MessageQueues used from the DebugHandler.
-  debugHandler(*debugReceiver, *debugSender, MAX_PACKAGE_SEND_SIZE, 0),
 #else
   ThreadFrame(settings, robotName, new DebugReceiver<MessageQueue>(this, "LocalConsole"), new DebugSender<MessageQueue>(*dummy, "LocaleConsole")),
 #endif
@@ -32,6 +31,8 @@ Debug::Debug(const Settings& settings, const std::string& robotName, const Confi
 #ifdef TARGET_ROBOT
   debugSender->reserve(MAX_PACKAGE_SEND_SIZE - 2000);
   debugReceiver->reserve(MAX_PACKAGE_RECEIVE_SIZE - 2000);
+  if(network)
+    debugHandler.emplace(*debugReceiver, *debugSender, MAX_PACKAGE_SEND_SIZE, 0);
 #endif
 }
 
@@ -178,7 +179,10 @@ bool Debug::main()
 #else
   for(DebugSender<MessageQueue>& sender : senders)
     sender.send();
-  debugHandler.communicate(true);
+  if(debugHandler)
+    debugHandler->communicate(true);
+  else
+    debugSender->clear();
 #ifdef NDEBUG
   // Stop debug in release after sending the module configuration
   printf("Stopping Debug\n");

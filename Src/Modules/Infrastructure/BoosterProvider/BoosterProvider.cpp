@@ -11,11 +11,16 @@
  */
 
 #include "BoosterProvider.h"
+#include "BoosterStatus.h"
 #include "Framework/Settings.h"
 #include "Platform/File.h"
 #include "Platform/SystemCall.h"
 #include "Platform/Time.h"
 #ifdef TARGET_ROBOT
+#include "Tools/Debugging/Mark2Capture.h"
+#include "Tools/Debugging/Mark2CaptureGraph.h"
+#include <algorithm>
+#include <cstdio>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <unistd.h>
@@ -30,6 +35,8 @@ namespace Main
 {
   extern booster::robot::b1::B1LocoClient client;
   extern booster::robot::light::LightControlClient ledControl;
+  extern BoosterStatus* boosterStatus;
+  void requestRestart();
 }
 using namespace Main;
 #endif
@@ -66,6 +73,7 @@ BoosterProvider::BoosterProvider()
     // Force to set LEDs at least once.
     ledState.r = 1;
   }
+  startTime = std::max(1u, Time::getRealSystemTime());
   start(this, &BoosterProvider::dampingModeHandler);
 
   char zoneTemperaturePath[] = "/sys/devices/virtual/thermal/thermal_zone0/temp";
@@ -141,57 +149,103 @@ void BoosterProvider::buttonEventHandler(const booster_interface::msg::ButtonEve
   }
 }
 
+namespace
+{
+  void traceLowState(const booster_interface::msg::LowState& lowState, unsigned bhumanMs, uint64_t timeNs)
+  {
+    const auto& serial = lowState.motor_state_serial();
+    const auto& parallel = lowState.motor_state_parallel();
+    const auto& imu = lowState.imu_state();
+    std::string fields = "\"source_ns\":null,\"bhuman_ms\":" + std::to_string(bhumanMs);
+    const auto array = [&fields](const char* name, size_t size, auto value)
+    {
+      fields += ",\"";
+      fields += name;
+      fields += "\":[";
+      for(size_t i = 0; i < size; ++i)
+      {
+        if(i)
+          fields += ',';
+        fields += Mark2Capture::number(value(i));
+      }
+      fields += ']';
+    };
+    array("q_rad", serial.size(), [&](size_t i) { return serial[i].q(); });
+    array("dq_rad_s", serial.size(), [&](size_t i) { return serial[i].dq(); });
+    array("tau_nm", serial.size(), [&](size_t i) { return parallel[i].tau_est(); });
+    array("gyro", 3, [&](size_t i) { return imu.gyro()[i]; });
+    array("acc", 3, [&](size_t i) { return imu.acc()[i]; });
+    array("rpy", 3, [&](size_t i) { return imu.rpy()[i]; });
+    Mark2Capture::event("low_state", 0, fields, timeNs);
+  }
+}
+
 void BoosterProvider::lowStateHandler(const booster_interface::msg::LowState& lowState)
 {
+  const uint64_t captureTime = Mark2Capture::enabled() ? Mark2Capture::monotonicNs() : 0;
   // During termination, the low state might be empty
-  if(lowState.motor_state_serial().size() != jointMapping.size())
-    return;
-
-  SYNC;
-  for(size_t joint = 0; joint < lowState.motor_state_serial().size(); ++joint)
+  if(lowState.motor_state_serial().size() != jointMapping.size() ||
+     lowState.motor_state_parallel().size() != jointMapping.size())
   {
-    const size_t index = jointMapping[joint];
-    ASSERT(index != Joints::numOfJoints); // This is not reported correctly, because this thread has no BH_TRACE_INIT
-    jointSensorData.angles[index] = lowState.motor_state_serial()[joint].q();
-    jointSensorData.velocity[index] = lowState.motor_state_serial()[joint].dq();
-    jointSensorData.torque[index] = lowState.motor_state_parallel()[joint].tau_est();
-    const unsigned char temperature = lowState.motor_state_parallel()[joint].temperature();
-    jointSensorData.temperatures[index] = temperature;
-    jointSensorData.status[index] = temperature < minHot ?  JointSensorData::regular
-                                    : temperature < minVeryHot ? JointSensorData::hot
-                                    : temperature < minCriticallyHot ? JointSensorData::veryHot
-                                    : JointSensorData::criticallyHot;
+    if(captureTime)
+      Mark2Capture::event("low_state_rejected", 0,
+                          "\"serial_joint_count\":" + std::to_string(lowState.motor_state_serial().size()) +
+                          ",\"parallel_joint_count\":" + std::to_string(lowState.motor_state_parallel().size()),
+                          captureTime);
+    return;
   }
 
-  if(!armPositionsOK)
+  unsigned bhumanMs;
   {
-    if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::lShoulderPitch]) || !shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::rShoulderPitch]))
+    SYNC;
+    for(size_t joint = 0; joint < lowState.motor_state_serial().size(); ++joint)
     {
-      if(theFrameInfo.getTimeSince(armPositionWarning) > armsWarningTime)
+      const size_t index = jointMapping[joint];
+      ASSERT(index != Joints::numOfJoints); // This is not reported correctly, because this thread has no BH_TRACE_INIT
+      jointSensorData.angles[index] = lowState.motor_state_serial()[joint].q();
+      jointSensorData.velocity[index] = lowState.motor_state_serial()[joint].dq();
+      jointSensorData.torque[index] = lowState.motor_state_parallel()[joint].tau_est();
+      const unsigned char temperature = lowState.motor_state_parallel()[joint].temperature();
+      jointSensorData.temperatures[index] = temperature;
+      jointSensorData.status[index] = temperature < minHot ?  JointSensorData::regular
+                                      : temperature < minVeryHot ? JointSensorData::hot
+                                      : temperature < minCriticallyHot ? JointSensorData::veryHot
+                                      : JointSensorData::criticallyHot;
+    }
+
+    if(!armPositionsOK)
+    {
+      if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::lShoulderPitch]) || !shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::rShoulderPitch]))
       {
-        armPositionWarning = theFrameInfo.time;
-        SystemCall::playSound("siren.wav", true);
-        SystemCall::say("Wrong Arm Position");
-        if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::lShoulderPitch]))
-          SystemCall::say("Left Arm");
-        if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::rShoulderPitch]))
-          SystemCall::say("Right Arm");
+        if(theFrameInfo.getTimeSince(armPositionWarning) > armsWarningTime)
+        {
+          armPositionWarning = theFrameInfo.time;
+          SystemCall::playSound("siren.wav", true);
+          SystemCall::say("Wrong Arm Position");
+          if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::lShoulderPitch]))
+            SystemCall::say("Left Arm");
+          if(!shoulderPitchRangeAtStart.isInside(jointSensorData.angles[Joints::rShoulderPitch]))
+            SystemCall::say("Right Arm");
+        }
+      }
+      else
+      {
+        armPositionsOK = true;
+        if(armPositionWarning != 0)
+          SystemCall::say("Arms are correct");
       }
     }
-    else
-    {
-      armPositionsOK = true;
-      if(armPositionWarning != 0)
-        SystemCall::say("Arms are correct");
-    }
+
+    inertialSensorData.gyro = {lowState.imu_state().gyro()[0], lowState.imu_state().gyro()[1], lowState.imu_state().gyro()[2]};
+    inertialSensorData.acc = {lowState.imu_state().acc()[0], lowState.imu_state().acc()[1], lowState.imu_state().acc()[2]};
+    inertialSensorData.angle = {lowState.imu_state().rpy()[0], lowState.imu_state().rpy()[1], lowState.imu_state().rpy()[2]};
+
+    jointSensorData.timestamp = Time::getRealSystemTime();
+    bhumanMs = jointSensorData.timestamp;
+    frameDataSignal.post();
   }
-
-  inertialSensorData.gyro = {lowState.imu_state().gyro()[0], lowState.imu_state().gyro()[1], lowState.imu_state().gyro()[2]};
-  inertialSensorData.acc = {lowState.imu_state().acc()[0], lowState.imu_state().acc()[1], lowState.imu_state().acc()[2]};
-  inertialSensorData.angle = {lowState.imu_state().rpy()[0], lowState.imu_state().rpy()[1], lowState.imu_state().rpy()[2]};
-
-  jointSensorData.timestamp = Time::getRealSystemTime();
-  frameDataSignal.post();
+  if(captureTime)
+    traceLowState(lowState, bhumanMs, captureTime);
 }
 
 void BoosterProvider::remoteControllerStateHandler(const booster_interface::msg::RemoteControllerState& remoteControllerState)
@@ -246,9 +300,30 @@ void BoosterProvider::robotStatusHandler(const booster_interface::msg::RobotStat
 {
   SYNC;
 
+  // Mark2: The state of charge (in %) of the first battery reporting one. Right after start, Booster reports
+  // soc = 0 until the BMS value arrived. This is treated as unknown (SensorData::off), not as empty.
   const std::vector<booster_interface::msg::RobotDdsBatteryStatus>& batteryStatuses = robotStatus.battery_vec();
-  if(!batteryStatuses.empty())
-    systemSensorData.batteryLevel = batteryStatuses.front().soc() * 0.01f;
+  const auto battery = std::find_if(batteryStatuses.begin(), batteryStatuses.end(),
+                                    [](const booster_interface::msg::RobotDdsBatteryStatus& battery) {return battery.soc() > 0.f;});
+  if(battery != batteryStatuses.end())
+  {
+    systemSensorData.batteryLevel = std::min(battery->soc(), 100.f) * 0.01f;
+    if(!batterySourceLogged)
+    {
+      std::printf("BoosterProvider: battery level from rt/device_gateway battery_vec[%d].soc: %.1f%%\n",
+                  static_cast<int>(battery - batteryStatuses.begin()), battery->soc());
+      batterySourceLogged = true;
+    }
+  }
+  else if(!batteryUnknownLogged && !batterySourceLogged)
+  {
+    if(batteryStatuses.empty())
+      std::printf("BoosterProvider: battery level unknown, rt/device_gateway has no battery_vec entries\n");
+    else
+      std::printf("BoosterProvider: battery level unknown, rt/device_gateway battery_vec[0] soc %.1f, voltage %.2f V\n",
+                  batteryStatuses.front().soc(), batteryStatuses.front().voltage());
+    batteryUnknownLogged = true;
+  }
 
   connectedJoints = 0;
   for(const booster_interface::msg::RobotDdsJointStatus& joint : robotStatus.joint_vec())
@@ -356,14 +431,132 @@ void BoosterProvider::waitForFrameData2()
     }
     if(canLeaveEmergencyMode)
     {
-      SystemCall::say("Body ready", true);
+      // Real state: low state received, all joints connected, Booster confirmed B-Human's custom mode,
+      // body unstiff. Holding the stand button works from now on.
+      SystemCall::say("Ready for stand", true);
+      std::printf("BoosterProvider: body under B-Human control, ready for stand\n");
       systemSensorData.emergencyMode = false;
     }
   }
+
+  // While in emergency (also right after start), announce the real state:
+  // - B-Human is connected to the body (low state, all joints) and Booster is in damping: "Hold F1 for control".
+  // - Otherwise, after 8 s, say what is missing.
+  const bool connectedAndDamping = lowStateReceived && connectedJoints == lowCmd.motor_cmd().size()
+                                   && robotMode == booster::robot::RobotMode::kDamping;
+  if(!systemSensorData.emergencyMode)
+  {
+    emergencySince = 0;
+    emergencyReasonSaid = false;
+    holdF1Said = false;
+  }
+  else if(!emergencySince)
+    emergencySince = std::max(1u, Time::getRealSystemTime());
+  else if(connectedAndDamping)
+  {
+    if(!holdF1Said)
+    {
+      SystemCall::say("Hold F1 for control", true);
+      std::printf("BoosterProvider: connected to body, Booster in damping, hold F1 for control\n");
+      holdF1Said = true;
+
+      // The robot has finished booting now. Tell once per start how to reach it.
+      if(!wirelessAddressSaid)
+      {
+        sayWirelessAddress();
+        wirelessAddressSaid = true;
+      }
+    }
+  }
+  else if(!emergencyReasonSaid && !holdF1Said && Time::getRealTimeSince(emergencySince) > 8000)
+  {
+    const char* reason = !lowStateReceived ? "Not ready, no low state"
+                         : connectedJoints != lowCmd.motor_cmd().size() ? "Not ready, joints missing"
+                         : robotMode == booster::robot::RobotMode::kUnknown ? "Not ready, no mode service"
+                         : robotMode != booster::robot::RobotMode::kCustom ? "Not ready, Booster has control"
+                         : "Not ready, waiting for body";
+    SystemCall::say(reason, true);
+    std::printf("BoosterProvider: %s (joints %zu/%zu, low state %d, mode %d)\n", reason, connectedJoints,
+                lowCmd.motor_cmd().size(), lowStateReceived ? 1 : 0, static_cast<int>(robotMode));
+    emergencyReasonSaid = true;
+  }
+
+  // Mark2: startup watchdog. If the body never sent a low state since start (e.g. DDS discovery
+  // failed while Booster restarted its services), B-Human can never control the robot. Fail
+  // visibly and terminate, so that systemd restarts it. Never done once a low state was received,
+  // i.e. the motors cannot have been driven by this process.
+  if(lowStateReceived)
+    lowStateEverReceived = true;
+  else if(!lowStateEverReceived && !restartRequested && Time::getRealTimeSince(startTime) > noBodyConnectionTimeout)
+  {
+    std::printf("BoosterProvider: no low state received within %d ms after start, terminating to be restarted\n", noBodyConnectionTimeout);
+    SystemCall::say("No body connection, restarting", true);
+    restartRequested = true;
+    requestRestart();
+  }
+
+  publishStatus(lowStateReceived, connectedJoints, robotMode);
 #else
   Thread::yield();
 #endif
 }
+
+#ifdef TARGET_ROBOT
+void BoosterProvider::publishStatus(bool lowStateReceived, size_t connectedJoints, booster::robot::RobotMode robotMode)
+{
+  BoosterStatus::Control control = BoosterStatus::starting;
+  if(!systemSensorData.emergencyMode)
+  {
+    control = BoosterStatus::ready;
+    for(size_t joint = 0; joint < lowCmd.motor_cmd().size(); ++joint)
+    {
+      const size_t index = jointMapping[joint];
+      if(theJointRequest.angles[index] != SensorData::off && theJointRequest.stiffnessData.stiffnesses[index] > 0)
+        control = BoosterStatus::active;
+    }
+  }
+  else if(!lowStateReceived)
+    control = lowStateEverReceived || Time::getRealTimeSince(startTime) > 8000 ? BoosterStatus::noLowState : BoosterStatus::starting;
+  else if(connectedJoints != lowCmd.motor_cmd().size())
+    control = BoosterStatus::jointsMissing;
+  else if(robotMode == booster::robot::RobotMode::kUnknown)
+    control = BoosterStatus::noModeService;
+  else if(robotMode == booster::robot::RobotMode::kDamping)
+    control = BoosterStatus::holdF1;
+  else if(robotMode != booster::robot::RobotMode::kCustom)
+    control = BoosterStatus::boosterHasControl;
+
+  boosterStatus->control.store(control, std::memory_order_relaxed);
+  boosterStatus->motionPhase.store(static_cast<int>(theMotionInfo.executedPhase), std::memory_order_relaxed);
+  boosterStatus->playerState.store(static_cast<int>(theGameState.playerState), std::memory_order_relaxed);
+  boosterStatus->heartbeat.fetch_add(1, std::memory_order_release);
+}
+
+void BoosterProvider::sayWirelessAddress()
+{
+  // The main process determines the address every 5 s, so that the motion thread does not have to.
+  // Only if it could not be read from there (e.g. no shared memory), it is determined here.
+  std::string address;
+  if(!boosterStatus->getPublishedWirelessAddress(address))
+    address = BoosterStatus::getWirelessAddress();
+  if(address.empty())
+  {
+    std::printf("BoosterProvider: no Wi-Fi address\n");
+    return;
+  }
+  std::printf("BoosterProvider: Wi-Fi address %s\n", address.c_str());
+
+  // Spell it out so that the speech synthesis does not read the parts as numbers.
+  static const char* digits[] = {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"};
+  std::string text = "Wireless address";
+  for(const char c : address)
+    if(c >= '0' && c <= '9')
+      text += std::string(" ") + digits[c - '0'];
+    else if(c == '.')
+      text += ", dot,";
+  SystemCall::say(text.c_str(), true);
+}
+#endif
 
 void BoosterProvider::finishFrame()
 {
@@ -417,7 +610,19 @@ void BoosterProvider::finishFrame2()
     motorCmd.weight(1.f);
   }
 
-  VERIFY(lowCmdPublisher.Write(&lowCmd));
+  const uint64_t captureFrame = Mark2CaptureGraph::firstMotionRequestFrame();
+  const uint64_t beforeSubmit = captureFrame ? Mark2Capture::monotonicNs() : 0;
+  const bool submitted = lowCmdPublisher.Write(&lowCmd);
+  if(captureFrame)
+  {
+    const uint64_t returned = Mark2Capture::monotonicNs();
+    Mark2Capture::event("lowcmd_submit", captureFrame,
+                        "\"returned_ns\":" + std::to_string(returned) +
+                        ",\"ok\":" + (submitted ? "true" : "false") +
+                        ",\"emergency_mode\":" + (systemSensorData.emergencyMode ? "true" : "false"),
+                        beforeSubmit);
+  }
+  VERIFY(submitted);
 
   if(Global::getSettings().robotType == Settings::k1)
   {

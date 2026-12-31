@@ -14,6 +14,7 @@
 
 #ifdef TARGET_ROBOT
 #include "Framework/DebugHandler.h"
+#include <optional>
 #endif
 #include "Framework/Configuration.h"
 #include "Framework/ModuleGraphCreator.h"
@@ -33,7 +34,7 @@ class Debug : public ThreadFrame
 {
 private:
 #ifdef TARGET_ROBOT
-  DebugHandler debugHandler;
+  std::optional<DebugHandler> debugHandler;
 #endif
 
   std::string threadName; /**< The thread the messages from the GUI are meant to be sent to. */
@@ -61,8 +62,9 @@ public:
    * @param settings The settings of this thread.
    * @param robotName The name of the robot this thread belongs to.
    * @param config The initial configuration of all threads.
+   * @param network Whether to open the debug TCP listener on the robot.
    */
-  Debug(const Settings& settings, const std::string& robotName, const Configuration& config);
+  Debug(const Settings& settings, const std::string& robotName, const Configuration& config, bool network = true);
 
 protected:
   /**
